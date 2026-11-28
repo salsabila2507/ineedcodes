@@ -21,6 +21,7 @@ import { spawnSync } from 'node:child_process';
 import { mcpConfigured } from './mcp.js';
 import { listSkills, findSkill, devKeyword } from './skills.js';
 import { runInit } from './init.js';
+import { acpRoute, acpModels, acpTurn, closeAcp } from './acpsession.js';
 
 function currentBranch(cwd) {
   const r = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, encoding: 'utf8' });
@@ -171,6 +172,13 @@ export function fmtResultLine(toolName, out) {
 
 // 'openai/glm-5.3-flash' -> 'GLM 5.3 Flash' (compact label for the composer corner)
 function prettyModel(model) {
+  const route = acpRoute(model);
+  if (route) {
+    const name = route.model.split(/[-_]/).filter(Boolean)
+      .map(w => (/^[a-z]{1,3}$/.test(w) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1)))
+      .join(' ');
+    return route.agent.short + ' · ' + name;
+  }
   const tail = String(model || '').split('/').pop();
   return tail
     .split(/[-_]/)
@@ -443,6 +451,8 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
 
   function doExit() {
     closed = true;
+    // an agent started for an ACP model outlives no session
+    closeAcp();
     // a killed process must never leave the terminal in alt-screen with a
     // hidden cursor, so restore it on the way out no matter how we got here
     try { if (TUI) { screen.resetRegion(); screen.exit(); } } catch {}
@@ -520,7 +530,17 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
     // the server's full catalog stays the truth (a saved model is valid even when
     // the filter hides it); the filter only decides what is shown here. The
     // picker scrolls, so nothing is hidden beyond a fixed slice
-    const list = filterModels(models, state.modelSuffix);
+    let list = filterModels(models, state.modelSuffix);
+    // every agent this computer has signed in adds its own models to the same
+    // list: picking one runs that turn through the agent, no API key needed
+    const acpList = await acpModels().catch(() => []);
+    const acpShown = state.modelSuffix
+      ? acpList.filter(m => m.id.toLowerCase().endsWith(state.modelSuffix.toLowerCase()))
+      : acpList;
+    if (acpShown.length) {
+      list = [...list, ...acpShown.map(m => m.id)];
+      say(T.muted('   agents: ' + [...new Set(acpShown.map(m => m.short))].join(', ') + ' (pick one, or type its id)'));
+    }
     if (list.length === 0) {
       say(yellow(`   No model name ends with "${state.modelSuffix}".`) + T.muted(' Change or clear the filter: /config models <ending>, or /config models off'));
       return;
@@ -731,6 +751,7 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
         say(fmtResultLine(lastToolName ?? '', out));
       },
       onText: t => { stop(); },
+      onAcpLine: line => { stop(); say(T.muted(String(line).replace(/^\s+/, '  '))); },
       onDelta: chunk => {
         // stream into the chat buffer; the full text lands on flushStreamed()
         lastStreamedForHooks += chunk;
@@ -812,6 +833,7 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
         return false;
       },
       approved,
+      acpAutoAllow: state.permEdit === 'allow' && state.permShell === 'allow',
       onRunStart: c => { activeRun = c; },
       onRunEnd: () => { activeRun = null; stop(); }
     };
@@ -833,7 +855,11 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
     lastProgressAt = 0;
     let retrying = false;   // the retry's own finally owns the cleanup then
     try {
-      const res = await runObjective(state, input, process.cwd(), history, hooks);
+      const route = acpRoute(state.model);
+      if (route) activeRun = new AbortController();
+      const res = route
+        ? await acpTurn({ model: state.model, text: input, cwd: process.cwd(), hooks, signal: activeRun?.signal })
+        : await runObjective(state, input, process.cwd(), history, hooks);
       // kill a pending stream flush before painting the verdict, or it would
       // truncate the chat back past the Done line
       if (streamFlushTimer) { clearTimeout(streamFlushTimer); streamFlushTimer = null; }

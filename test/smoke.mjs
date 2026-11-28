@@ -2372,6 +2372,27 @@ if (process.platform !== 'win32') {
         && prompt?.params?.prompt?.[0]?.text === 'do it', JSON.stringify({ set, prompt }));
   }
   {
+    // /model shows what every signed-in agent offers, next to the provider's list
+    const { server, port } = await mock('default');
+    fs.writeFileSync(path.join(CFG, 'config.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:' + port + '/v1', apiKey: SECRET, model: 'mock-mini', permEdit: 'allow', permShell: 'allow' }), { mode: 0o600 });
+    const { out } = await run([], { fakePath: bin, input: '/model\n\n/exit\n' });
+    server.close();
+    check('session: /model lists the agent models beside the provider ones',
+      /agents: .*\boc\b/.test(out) && out.includes('oc:fake-1'), out.slice(-700));
+  }
+  {
+    // a saved agent model runs the turn inside that agent, not through the provider
+    fs.rmSync(logFile, { force: true });
+    const { server, port } = await mock('default');
+    fs.writeFileSync(path.join(CFG, 'config.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:' + port + '/v1', apiKey: SECRET, model: 'oc:fake-1', permEdit: 'allow', permShell: 'allow' }), { mode: 0o600 });
+    const { code, out } = await run([], { fakePath: bin, env: { FAKE_ACP_LOG: logFile }, input: 'hello from acp\n/exit\n' });
+    server.close();
+    const sent = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split(String.fromCharCode(10)).map(l => JSON.parse(l)) : [];
+    check('session: a model of an agent runs the turn there, not through the provider',
+      code === 0 && out.includes('ECHO:hello from acp') && !out.includes('FROM-PROVIDER')
+        && sent.some(m => m.method === 'session/prompt' && m.params.prompt[0].text === 'hello from acp'), out.slice(-600));
+  }
+  {
     const { code, out } = await run(['acp', 'opencode'], { fakePath: bin, env: { FAKE_ACP_LOG: logFile } });
     check('cli acp: chat without a terminal asks for a task instead of hanging', code === 1 && out.includes('ineed acp opencode'), out);
   }

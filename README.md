@@ -134,6 +134,8 @@ ineed acp antigravity                      # a chat that stays in one session
 
 When the agent asks before changing a file or running a command, ineed asks you: `y` for once, `a` for always, anything else is no. With both permissions set to "always allowed" in `/config` it answers yes on its own. When nobody can answer (piped input), it says no. If the agent says you are not signed in, ineed lists its sign-in options and runs the one you pick.
 
+**Models from these agents in a normal session.** Your `ineed` session's `/model` list also shows what each signed-in agent offers, as ids like `agy:gemini-4-hydrogen` or `oc:free`. Pick one and that turn runs inside the agent, with its own tools and sign-in; pick a provider model again and ineed is back to its own agent loop. History, approvals, and the status bar work the same either way.
+
 **Antigravity: only while you drive.** Google allows `agy acp` only in a chat a person drives directly. Accounts used through automation have been suspended. So ineed never uses it from `ineed serve`, `ineed telegram` or a script, and you should not either.
 
 ## From Telegram or an app

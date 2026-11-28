@@ -1,0 +1,146 @@
+// acpsession.js: let one ineed session use the models of every agent it has,
+// not just the API provider. A model id of the form "agy:gemini-4-hydrogen" means
+// "run this turn through Antigravity": the agent keeps its own sign-in and tools,
+// so a plan or a free tier is enough and ineed needs no API key for it.
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { detect, findAgent, connect, describeUpdate } from './acp.js';
+
+const configDir = () => process.env.INEED_CONFIG_DIR || path.join(os.homedir(), '.ineedcodes');
+const cacheFile = () => path.join(configDir(), 'acp-models.json');
+const DAY = 24 * 60 * 60 * 1000;
+
+export function acpRoute(model) {
+  const text = String(model ?? '');
+  const cut = text.indexOf(':');
+  if (cut <= 0) return null;
+  const agent = findAgent(text.slice(0, cut));
+  return agent ? { agent, model: text.slice(cut + 1) } : null;
+}
+
+const readCache = () => {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cacheFile(), 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch { return {}; }
+};
+
+function writeCache(all) {
+  try {
+    fs.mkdirSync(configDir(), { recursive: true });
+    fs.writeFileSync(cacheFile(), JSON.stringify(all));
+  } catch {}
+}
+
+// What one installed agent offers. Cached for a day, since a session that opens
+// /model twice should not pay for a process and a handshake twice.
+export async function catalogFor(agentId, { cwd = process.cwd(), fresh = false } = {}) {
+  const agent = findAgent(agentId);
+  if (!agent) return null;
+  const cache = readCache();
+  const hit = cache[agent.id];
+  if (!fresh && hit && Array.isArray(hit.models) && Date.now() - (hit.at ?? 0) < DAY) return hit;
+  const where = detect([agent])[0];
+  if (!where?.found) return null;
+  let session = null;
+  try {
+    session = await connect({ command: where.command, args: agent.args, cwd });
+    const option = (session.agent.configOptions ?? []).find(o => o.category === 'model') ?? null;
+    const entry = {
+      at: Date.now(),
+      command: where.command,
+      models: (option?.options ?? []).map(o => ({ value: String(o.value), name: String(o.name ?? o.value) })),
+      current: option?.currentValue ?? null
+    };
+    if (!entry.models.length) return null;
+    cache[agent.id] = entry;
+    writeCache(cache);
+    return entry;
+  } catch {
+    return null;
+  } finally {
+    session?.agent.stop();
+  }
+}
+
+// Every model of every agent this computer has, as model ids a session can pick.
+export async function acpModels({ cwd = process.cwd(), fresh = false } = {}) {
+  const found = detect().filter(a => a.found);
+  const lists = await Promise.all(found.map(a => catalogFor(a.id, { cwd, fresh }).catch(() => null)));
+  const out = [];
+  found.forEach((agent, i) => {
+    for (const m of lists[i]?.models ?? []) {
+      out.push({ id: agent.short + ':' + m.value, short: agent.short, name: m.name, agent: agent.name });
+    }
+  });
+  return out;
+}
+
+// One live agent per (agent, model) for the life of the session: a follow-up then
+// keeps the agent's own conversation instead of starting over.
+const live = new Map();
+
+async function open(agent, cwd, model, { onUpdate, onPermission }) {
+  const key = agent.id + '|' + model + '|' + cwd;
+  const cached = live.get(key);
+  if (cached) return cached;
+  const where = detect([agent])[0];
+  if (!where?.found) throw new Error(agent.name + ' is not installed here (no "' + agent.commands.join('" or "') + '")');
+  const { agent: client } = await connect({ command: where.command, args: agent.args, cwd, onUpdate, onPermission, terminalAuth: false });
+  const option = (client.configOptions ?? []).find(o => o.category === 'model');
+  if (option && model && option.currentValue !== model) await client.setConfig(option.id, model);
+  live.set(key, client);
+  return client;
+}
+
+export function closeAcp() {
+  for (const client of live.values()) client.stop();
+  live.clear();
+}
+
+// Run one turn through an agent. Returns the same shape runObjective returns, so
+// the session renders and stores it the same way.
+export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, signal }) {
+  const route = acpRoute(model);
+  if (!route) throw new Error('not an agent model: ' + model);
+  const { agent, model: modelId } = route;
+  let answer = '';
+  const onUpdate = update => {
+    const d = describeUpdate(update);
+    if (!d) return;
+    if (d.stream) { answer += d.text; hooks.onDelta?.(d.text); return; }
+    hooks.onAcpLine?.(d.line);
+  };
+  // the agent's permission questions land on the same approval prompt ineed uses
+  const onPermission = async params => {
+    const options = params?.options ?? [];
+    // the saved permissions mean the same here as inside ineed's own agent
+    if (hooks.acpAutoAllow) return (options.find(o => o.kind === 'allow_always') ?? options.find(o => o.kind === 'allow_once'))?.optionId ?? null;
+    const always = options.find(o => o.kind === 'allow_always');
+    const once = options.find(o => o.kind === 'allow_once');
+    const reject = options.find(o => o.kind === 'reject_once') ?? options.find(o => o.kind === 'reject_always');
+    const title = String(params?.toolCall?.title ?? 'a tool');
+    const kind = String(params?.toolCall?.kind ?? '');
+    const category = /edit|write|move|copy/i.test(kind) ? 'edit' : 'shell';
+    const verdict = hooks.onApprove
+      ? await hooks.onApprove(category, title, kind === 'edit' ? { path: title } : { command: title })
+      : 'always';
+    if (verdict === 'always') return (always ?? once)?.optionId ?? null;
+    if (verdict) return once?.optionId ?? always?.optionId ?? null;
+    return reject?.optionId ?? null;
+  };
+  const client = await open(agent, cwd, modelId, { onUpdate, onPermission });
+  const stop = () => client.cancel();
+  signal?.addEventListener('abort', stop, { once: true });
+  try {
+    hooks.onText?.('');
+    const res = await client.prompt(text);
+    return { answer: answer.trim(), changed: [], ran: [], usage: null, stopReason: res?.stopReason ?? 'end_turn' };
+  } catch (err) {
+    if (signal?.aborted) return { answer: answer.trim(), changed: [], ran: [], usage: null, aborted: true, stopReason: 'stopped' };
+    throw err;
+  } finally {
+    signal?.removeEventListener('abort', stop);
+  }
+}
