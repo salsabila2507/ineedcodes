@@ -23,17 +23,58 @@ export const AGENTS = [
     id: 'antigravity', name: 'Antigravity', short: 'agy', commands: ['agy'], args: ['acp'],
     why: 'Google, free plan',
     install: 'curl -fsSL https://antigravity.google/cli/install.sh | bash   (Windows: irm https://antigravity.google/cli/install.ps1 | iex)',
+    installCmd: { posix: 'curl -fsSL https://antigravity.google/cli/install.sh | bash', win32: 'powershell -NoProfile -Command "irm https://antigravity.google/cli/install.ps1 | iex"' },
     login: 'agy acp --login',
+    // where Google's installer puts it without always editing PATH
     paths: [['.local', 'bin', 'agy'], ['AppData', 'Local', 'agy', 'bin', 'agy.exe']],
     // Google allows agy acp only while a person drives the session: never from serve, telegram or scripts
     personOnly: true
   },
-  { id: 'opencode', name: 'OpenCode', short: 'oc', commands: ['opencode'], args: ['acp'], why: 'free models', install: 'npm install -g opencode-ai', login: 'opencode auth login' },
-  { id: 'mistral', name: 'Mistral Vibe', short: 'vibe', commands: ['vibe-acp'], args: [], why: 'Mistral free tier', install: 'uv tool install mistral-vibe   (Windows: winget install MistralAI.MistralVibe.ACP)', login: 'vibe   (or sign in through Mistral AI Studio when ineed asks)' },
-  { id: 'goose', name: 'Goose', short: 'gs', commands: ['goose'], args: ['acp'], why: 'Block', install: 'see https://goose-docs.ai', login: 'goose configure' },
-  { id: 'qwen', name: 'Qwen Code', short: 'qw', commands: ['qwen'], args: ['--acp'], why: 'Qwen', install: 'npm install -g @qwen-code/qwen-code', login: 'qwen' },
-  { id: 'claude', name: 'Claude Code', short: 'cc', commands: ['claude-agent-acp', 'claude-code-acp'], args: [], why: 'Claude plan', install: 'npm install -g @agentclientprotocol/claude-agent-acp', login: 'claude   (then /login)' },
-  { id: 'codex', name: 'Codex', short: 'cx', commands: ['codex-acp'], args: [], why: 'ChatGPT plan', install: 'npm install -g @agentclientprotocol/codex-acp', login: 'codex login' }
+  {
+    id: 'opencode', name: 'OpenCode', short: 'oc', commands: ['opencode'], args: ['acp'],
+    why: 'free models',
+    install: 'npm install -g opencode-ai',
+    installCmd: { posix: 'npm install -g opencode-ai', win32: 'npm install -g opencode-ai' },
+    login: 'opencode auth login',
+    paths: [['.opencode', 'bin', 'opencode'], ['.local', 'bin', 'opencode'], ['AppData', 'Roaming', 'npm', 'opencode.cmd']]
+  },
+  {
+    id: 'mistral', name: 'Mistral Vibe', short: 'vibe', commands: ['vibe-acp'], args: [],
+    why: 'Mistral free tier',
+    install: 'uv tool install mistral-vibe   (Windows: winget install MistralAI.MistralVibe.ACP)',
+    installCmd: { posix: 'uv tool install mistral-vibe', win32: 'winget install --id MistralAI.MistralVibe.ACP -e --accept-source-agreements --accept-package-agreements' },
+    login: 'vibe   (or sign in through Mistral AI Studio when ineed asks)',
+    paths: [['.local', 'bin', 'vibe-acp'], ['AppData', 'Roaming', 'npm', 'vibe-acp.cmd']]
+  },
+  {
+    id: 'goose', name: 'Goose', short: 'gs', commands: ['goose'], args: ['acp'],
+    why: 'Block', install: 'see https://goose-docs.ai', login: 'goose configure',
+    paths: [['.local', 'bin', 'goose']]
+  },
+  {
+    id: 'qwen', name: 'Qwen Code', short: 'qw', commands: ['qwen'], args: ['--acp'],
+    why: 'Qwen',
+    install: 'npm install -g @qwen-code/qwen-code',
+    installCmd: { posix: 'npm install -g @qwen-code/qwen-code', win32: 'npm install -g @qwen-code/qwen-code' },
+    login: 'qwen',
+    paths: [['.local', 'bin', 'qwen'], ['AppData', 'Roaming', 'npm', 'qwen.cmd']]
+  },
+  {
+    id: 'claude', name: 'Claude Code', short: 'cc', commands: ['claude-agent-acp', 'claude-code-acp'], args: [],
+    why: 'Claude plan',
+    install: 'npm install -g @agentclientprotocol/claude-agent-acp',
+    installCmd: { posix: 'npm install -g @agentclientprotocol/claude-agent-acp', win32: 'npm install -g @agentclientprotocol/claude-agent-acp' },
+    login: 'claude   (then /login)',
+    paths: [['.local', 'bin', 'claude-agent-acp'], ['AppData', 'Roaming', 'npm', 'claude-agent-acp.cmd']]
+  },
+  {
+    id: 'codex', name: 'Codex', short: 'cx', commands: ['codex-acp'], args: [],
+    why: 'ChatGPT plan',
+    install: 'npm install -g @agentclientprotocol/codex-acp',
+    installCmd: { posix: 'npm install -g @agentclientprotocol/codex-acp', win32: 'npm install -g @agentclientprotocol/codex-acp' },
+    login: 'codex login',
+    paths: [['.local', 'bin', 'codex-acp'], ['AppData', 'Roaming', 'npm', 'codex-acp.cmd']]
+  }
 ];
 
 export function findAgent(id) {

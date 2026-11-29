@@ -2338,6 +2338,12 @@ if (process.platform !== 'win32') {
     const { code, out } = await run(['acp', 'goose', 'hi'], { env: { PATH: empty + path.delimiter + nodeDir, HOME: empty } });
     check('cli acp: missing agent says how to install and sign in', code === 1 && out.includes('not installed') && out.includes('sign in once'), out);
   }
+  {
+    // without a terminal it prints the installer instead of running it
+    const { code, out } = await run(['acp', 'qw', 'hi'], { env: { PATH: empty + path.delimiter + nodeDir, HOME: empty } });
+    check('cli acp: a piped run prints the exact installer and never runs it',
+      code === 1 && out.includes('npm install -g @qwen-code/qwen-code') && !out.includes('Install it now?'), out);
+  }
   fs.writeFileSync(path.join(bin, 'opencode'), '#!/bin/sh\nexec "' + process.execPath + '" "' + path.join(ROOT, 'test', 'fixtures', 'fake-acp.mjs') + '"\n', { mode: 0o755 });
   const logFile = path.join(TMP, 'acp-cli-log.jsonl');
   fs.mkdirSync(CFG, { recursive: true });

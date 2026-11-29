@@ -195,16 +195,50 @@ if (args[0] === 'acp') {
     console.error(red('No agent named "' + agentArg + '".') + dim('  Known: ' + AGENTS.map(a => a.id).join(', ')));
     process.exit(1);
   }
-  const here = list.find(a => a.id === agent.id);
-  if (!here?.found) {
-    console.error(red(agent.name + ' is not installed here') + dim(' (no "' + agent.commands.join('" or "') + '" command found).'));
-    console.error(dim('  1. install: ') + agent.install);
-    console.error(dim('  2. sign in once: ') + agent.login);
-    console.error(dim('  3. run this again.'));
-    process.exit(1);
-  }
   const cfg = loadConfig() ?? {};
   const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  let here = list.find(a => a.id === agent.id);
+  if (!here?.found) {
+    console.error(red(agent.name + ' is not installed here') + dim(' (no "' + agent.commands.join('" or "') + '" command found).'));
+    const command = agent.installCmd?.[process.platform === 'win32' ? 'win32' : 'posix'];
+    if (!interactive || !command) {
+      console.error(dim('  1. install: ') + agent.install);
+      console.error(dim('  2. sign in once: ') + agent.login);
+      console.error(dim('  3. run this again.'));
+      process.exit(1);
+    }
+    // ask before touching the machine, and show the exact command first
+    console.log(dim('  install: ') + command);
+    const yes = (await (async () => {
+      const { createInterface } = await import('node:readline');
+      const { makeInput } = await import('./ui.js');
+      const rl0 = createInterface({ input: process.stdin, output: process.stdout });
+      const ask0 = makeInput(rl0);
+      const a = await ask0(yellow('  Install it now? [y/N]'), { onEof: 'n' }).catch(() => 'n');
+      rl0.close();
+      return a;
+    })()).trim().toLowerCase();
+    if (!['y', 'yes', 'ya'].includes(yes)) {
+      console.error(dim('  nothing installed. Later: ') + command);
+      process.exit(1);
+    }
+    console.log(dim('  installing... this can take a minute'));
+    const { spawnSync } = await import('node:child_process');
+    const run = spawnSync(command, { shell: true, stdio: 'inherit' });
+    if (run.status !== 0) {
+      console.error(red('  the installer stopped with code ' + run.status + '.'));
+      console.error(dim('  run it yourself, then try again: ') + command);
+      process.exit(1);
+    }
+    here = detect().find(a => a.id === agent.id);
+    if (!here?.found) {
+      console.error(red('  installed, but "' + agent.commands[0] + '" is still not found.'));
+      console.error(dim('  open a new terminal (PATH changes need one), then run this again.'));
+      process.exit(1);
+    }
+    console.log(green('  installed.'));
+    if (agent.login) console.log(dim('  sign in once with: ') + agent.login + dim('  (ineed asks too, if the agent does)'));
+  }
   if (agent.personOnly && !interactive) {
     console.error(red('  ' + agent.name + ' only runs when you type in a terminal yourself, not from a script or a pipe.'));
     console.error(dim('  Google suspends accounts used through automation. Use another agent (for example opencode) for scripts.'));
