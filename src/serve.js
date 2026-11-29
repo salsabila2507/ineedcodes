@@ -4,6 +4,7 @@
 
 import http from 'node:http';
 import { runObjective } from './agent.js';
+import { acpRoute } from './acpsession.js';
 
 // Tasks run one at a time: two agents editing the same folder at once is how
 // work gets lost. Everything queued keeps its place and reports when it is done.
@@ -31,6 +32,11 @@ export function createHost(cfg, { cwd, onEvent = () => {} } = {}) {
       busy = true;
       emit({ type: 'started', text: task });
       try {
+        // an agent model runs in the agent's own hands, and the agent may only be
+        // driven by a person: remote work always goes through ineed's own loop
+        if (acpRoute(cfg?.model)) {
+          throw new Error('The saved model belongs to an agent (' + cfg.model + '). ineed serve and ineed telegram run ineed\'s own loop, so pick a provider model for remote work: /model in a session.');
+        }
         const r = await runObjective(cfg, task, cwd, [], {
           onRunStart: c => { current = c; },
           onRunEnd: () => { current = null; },
