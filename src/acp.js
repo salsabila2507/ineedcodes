@@ -12,6 +12,8 @@ import { VERSION } from './ui.js';
 
 const PROTOCOL_VERSION = 1;
 export const AUTH_REQUIRED = -32000;
+// how long a cancelled turn may keep waiting for the agent to acknowledge it
+const STUCK_MS = Number(process.env.INEED_ACP_STUCK_MS) || 8000;
 // npm puts .cmd shims on Windows, which only start through a shell
 const WIN = process.platform === 'win32';
 
@@ -107,6 +109,7 @@ export function startAgent({ command, args = [], cwd, env = process.env, onUpdat
   let stderr = '';
   let dead = null;
   let cancelled = false;
+  let stuck = null;
   // one permission question at a time: a second one waits for the first answer
   let permissionChain = Promise.resolve();
 
@@ -214,10 +217,32 @@ export function startAgent({ command, args = [], cwd, env = process.env, onUpdat
     get configOptions() { return configOptions; },
     prompt: async (text, sid = sessionId) => {
       cancelled = false;
-      return request('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: String(text) }] });
+      try {
+        return await request('session/prompt', { sessionId: sid, prompt: [{ type: 'text', text: String(text) }] });
+      } finally {
+        if (stuck) { clearTimeout(stuck); stuck = null; }
+      }
     },
     // after a cancel, permission questions still open must be answered "cancelled"
-    cancel: (sid = sessionId) => { cancelled = true; notify('session/cancel', { sessionId: sid }); }
+    cancel: (sid = sessionId) => {
+      cancelled = true;
+      notify('session/cancel', { sessionId: sid });
+      // an agent that ignores session/cancel would leave the turn waiting with no
+      // way out; give it a few seconds, then end the process so the caller sees why
+      if (stuck) clearTimeout(stuck);
+      stuck = setTimeout(() => {
+        stuck = null;
+        dead = 'the agent did not answer the cancel';
+        // answer the caller as cancelled instead of leaving it hanging on an agent
+        // that ignored session/cancel, then end the process
+        for (const { reject } of pending.values()) {
+          reject(Object.assign(new Error('the agent did not answer the cancel'), { code: 'cancelled' }));
+        }
+        pending.clear();
+        try { child.kill('SIGKILL'); } catch {}
+      }, STUCK_MS);
+      stuck.unref?.();
+    }
   };
   return api;
 }

@@ -751,7 +751,12 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
         say(fmtResultLine(lastToolName ?? '', out));
       },
       onText: t => { stop(); },
-      onAcpLine: line => { stop(); say(T.muted(String(line).replace(/^\s+/, '  '))); },
+      onAcpLine: line => {
+        stop();
+        // an agent names its tools in its own words: keep one screen line
+        const width = Math.max(20, (process.stdout.columns || 80) - 4);
+        say(T.muted(trunc(String(line).replace(/^\s+/, '  '), width)));
+      },
       onDelta: chunk => {
         // stream into the chat buffer; the full text lands on flushStreamed()
         lastStreamedForHooks += chunk;
@@ -809,10 +814,10 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
         const detail = input2?.command ? String(input2.command)
           : input2?.url ? String(input2.url)
           : input2?.path ? String(input2.path)
-          : trunc(JSON.stringify(input2 ?? {}), 90);
+          : (input2 && Object.keys(input2).length ? trunc(JSON.stringify(input2), 90) : '');
         const overwrites = (name === 'write_file' || name === 'copy_file' || name === 'move_file') && input2?.path
           && fs.existsSync(path.resolve(process.cwd(), String(input2.path))) ? T.warning('  (overwrites an existing file)') : '';
-        say(T.warning('  ⚠ approval needed') + ' ' + T.command(name) + T.muted(' ' + detail) + overwrites);
+        say(T.warning('  ⚠ approval needed') + ' ' + T.command(name) + (detail ? T.muted(' ' + detail) : '') + overwrites);
         const a = await ask('     [y] once (Enter) · [a] this session · [s] always (save) · [n] no: ', { onEof: 'n' });
         const c = a.trim().toLowerCase();
         if (c === 's' || c === 'save' || c === 'simpan') {

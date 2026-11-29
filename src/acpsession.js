@@ -5,7 +5,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { detect, findAgent, connect, describeUpdate } from './acp.js';
+import { detect, findAgent, connect, describeUpdate, AUTH_REQUIRED } from './acp.js';
 
 const configDir = () => process.env.INEED_CONFIG_DIR || path.join(os.homedir(), '.ineedcodes');
 const cacheFile = () => path.join(configDir(), 'acp-models.json');
@@ -86,10 +86,35 @@ async function open(agent, cwd, model, { onUpdate, onPermission }) {
   const cached = live.get(key);
   if (cached) return cached;
   const where = detect([agent])[0];
-  if (!where?.found) throw new Error(agent.name + ' is not installed here (no "' + agent.commands.join('" or "') + '")');
-  const { agent: client } = await connect({ command: where.command, args: agent.args, cwd, onUpdate, onPermission, terminalAuth: false });
+  if (!where?.found) {
+    throw new Error(agent.name + ' is not installed here (no "' + agent.commands.join('" or "') + '"). Type /model to pick another model, or run ineed acp ' + agent.short);
+  }
+  let connected;
+  try {
+    connected = await connect({ command: where.command, args: agent.args, cwd, onUpdate, onPermission, terminalAuth: false });
+  } catch (err) {
+    // inside a session there is no room for the pick-a-sign-in prompt, so name the
+    // exact command that fixes it instead of the raw protocol error
+    if (err?.code === AUTH_REQUIRED) {
+      throw new Error(agent.name + ' needs a sign-in first. Run: ' + agent.login + '   then try again.');
+    }
+    throw err;
+  }
+  const client = connected.agent;
   const option = (client.configOptions ?? []).find(o => o.category === 'model');
-  if (option && model && option.currentValue !== model) await client.setConfig(option.id, model);
+  if (option && model) {
+    const offered = (option.options ?? []).map(o => o.value);
+    if (offered.length && !offered.includes(model)) {
+      // the agent dropped this model since the list was cached: drop the cache so
+      // /model shows the truth, and say what happened in words the user can act on
+      client.stop();
+      const cache = readCache();
+      delete cache[agent.id];
+      writeCache(cache);
+      throw new Error(agent.name + ' does not offer "' + model + '" any more. Type /model to pick another.');
+    }
+    if (option.currentValue !== model) await client.setConfig(option.id, model);
+  }
   live.set(key, client);
   return client;
 }
@@ -120,11 +145,14 @@ export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, si
     const always = options.find(o => o.kind === 'allow_always');
     const once = options.find(o => o.kind === 'allow_once');
     const reject = options.find(o => o.kind === 'reject_once') ?? options.find(o => o.kind === 'reject_always');
-    const title = String(params?.toolCall?.title ?? 'a tool');
+    // the title is the agent's own words: keep it on one screen line, since it is
+    // shown in the approval prompt untruncated
+    const full = String(params?.toolCall?.title ?? 'a tool');
+    const title = full.length > 60 ? full.slice(0, 59) + '…' : full;
     const kind = String(params?.toolCall?.kind ?? '');
     const category = /edit|write|move|copy/i.test(kind) ? 'edit' : 'shell';
     const verdict = hooks.onApprove
-      ? await hooks.onApprove(category, title, kind === 'edit' ? { path: title } : { command: title })
+      ? await hooks.onApprove(category, title, {})
       : 'always';
     if (verdict === 'always') return (always ?? once)?.optionId ?? null;
     if (verdict) return once?.optionId ?? always?.optionId ?? null;
@@ -138,7 +166,9 @@ export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, si
     const res = await client.prompt(text);
     return { answer: answer.trim(), changed: [], ran: [], usage: null, stopReason: res?.stopReason ?? 'end_turn' };
   } catch (err) {
-    if (signal?.aborted) return { answer: answer.trim(), changed: [], ran: [], usage: null, aborted: true, stopReason: 'stopped' };
+    if (signal?.aborted || err?.code === 'cancelled') {
+      return { answer: answer.trim(), changed: [], ran: [], usage: null, aborted: true, stopReason: 'stopped' };
+    }
     throw err;
   } finally {
     signal?.removeEventListener('abort', stop);

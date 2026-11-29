@@ -2283,6 +2283,25 @@ fs.rmSync(CFG, { recursive: true, force: true });
       most === 1 && asked.join() === 'one,two' && seen.join('') === 'BOTH:y,n', JSON.stringify({ most, asked, seen }));
   }
 
+  // a cancelled turn cannot wait forever on an agent that ignores session/cancel
+  {
+    const s = await acp.connect({ command: process.execPath, args: [FAKE], cwd: TMP, env: { ...env('hang'), INEED_ACP_STUCK_MS: '300' } });
+    const pending = s.agent.prompt('never answered').then(() => 'resolved', e => e.code ?? e.message);
+    s.agent.cancel();
+    check('acp: a cancel the agent ignores ends the turn as cancelled', (await pending) === 'cancelled');
+    s.agent.stop();
+  }
+
+  // lines that are not JSON are ignored, and the real answers still arrive
+  {
+    const seen2 = [];
+    const s = await acp.connect({ command: process.execPath, args: [FAKE], cwd: TMP, env: env('garbage'), onUpdate: u2 => seen2.push(acp.describeUpdate(u2)), onPermission: async () => 'ok-once' });
+    const res2 = await s.agent.prompt('hi');
+    s.agent.stop();
+    check('acp: junk lines between messages are ignored',
+      res2?.stopReason === 'end_turn' && seen2.filter(d => d?.stream).map(d => d.text).join('').includes('ECHO:hi'));
+  }
+
   // auth_required: sign in through authenticate, then the session opens
   fs.rmSync(logFile, { force: true });
   let offered = null;
@@ -2397,6 +2416,13 @@ if (process.platform !== 'win32') {
     check('session: a model of an agent runs the turn there, not through the provider',
       code === 0 && out.includes('ECHO:hello from acp') && !out.includes('FROM-PROVIDER')
         && sent.some(m => m.method === 'session/prompt' && m.params.prompt[0].text === 'hello from acp'), out.slice(-600));
+  }
+  {
+    // the agent dropped a model the session still remembers: say so and point at /model
+    fs.writeFileSync(path.join(CFG, 'config.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:1/v1', apiKey: SECRET, model: 'oc:fake-1', permEdit: 'allow', permShell: 'allow' }), { mode: 0o600 });
+    const { out } = await run([], { fakePath: bin, env: { FAKE_ACP_MODELS: 'fake-2' }, input: 'go\n/exit\n' });
+    check('session: a model the agent no longer offers is reported with the way out',
+      out.includes('does not offer') && out.includes('/model'), out.slice(-400));
   }
   {
     const { code, out } = await run(['acp', 'opencode'], { fakePath: bin, env: { FAKE_ACP_LOG: logFile } });
