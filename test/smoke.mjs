@@ -2334,6 +2334,22 @@ fs.rmSync(CFG, { recursive: true, force: true });
     const brief = acpSession.briefFrom(story);
     check('acp: the session brief is short and keeps the newest lines',
       brief.includes('asked: first ask') && brief.includes('answered: second answer') && brief.length < 1300 && !brief.includes(long), brief.slice(0, 200));
+    // what the turn changed is reported, so the user does not have to hunt for it
+    process.env.PATH = acpBin + path.delimiter + before;
+    process.env.FAKE_ACP_LOG = logFile;
+    let wrote = null;
+    try {
+      wrote = await acpSession.acpTurn({ model: 'oc:fake-1', text: 'write it', cwd: TMP, hooks: {}, env: { ...process.env, FAKE_ACP_MODE: 'write' } });
+    } finally {
+      acpSession.closeAcp();
+      process.env.PATH = before;
+      if (beforeLog === undefined) delete process.env.FAKE_ACP_LOG;
+      else process.env.FAKE_ACP_LOG = beforeLog;
+      fs.rmSync(path.join(TMP, 'made-by-agent.txt'), { force: true });
+    }
+    check('acp: the turn reports the files it changed',
+      Array.isArray(wrote?.changed) && wrote.changed.includes('made-by-agent.txt'), JSON.stringify(wrote?.changed));
+
     check('acp: the first agent prompt carries the brief, follow-ups do not repeat it',
       prompts.length === 2 && prompts[0].includes('Earlier in this session') && prompts[0].includes('first ask')
         && prompts[0].includes('now do the next thing') && prompts[1] === 'and one more', JSON.stringify(prompts).slice(0, 400));

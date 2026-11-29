@@ -6,6 +6,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { detect, findAgent, connect, describeUpdate, AUTH_REQUIRED } from './acp.js';
+import { spawnSync } from 'node:child_process';
 
 const configDir = () => process.env.INEED_CONFIG_DIR || path.join(os.homedir(), '.ineedcodes');
 const cacheFile = () => path.join(configDir(), 'acp-models.json');
@@ -80,6 +81,52 @@ export async function acpModels({ cwd = process.cwd(), fresh = false } = {}) {
   return out;
 }
 
+// What the folder looks like right now, cheaply: git answers in a repository,
+// a two-level walk answers anywhere else. Used to say what an agent changed.
+const SKIP = new Set(['node_modules', '.git', 'dist', 'build', '.cache', 'target', 'vendor']);
+
+function snapshot(cwd) {
+  const git = spawnSync('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd, encoding: 'utf8' });
+  if (git.status === 0 && typeof git.stdout === 'string') {
+    const map = new Map();
+    for (const entry of git.stdout.split('\0')) {
+      if (!entry) continue;
+      const status = entry.slice(0, 2);
+      const file = entry.slice(3);
+      if (file) map.set(file, status);
+    }
+    return { kind: 'git', map };
+  }
+  const map = new Map();
+  const walk = (dir, depth) => {
+    if (depth > 2) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (SKIP.has(e.name)) continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) walk(full, depth + 1);
+      else {
+        try {
+          const st = fs.statSync(full);
+          map.set(path.relative(cwd, full), st.size + ':' + st.mtimeMs);
+        } catch {}
+      }
+    }
+  };
+  walk(cwd, 0);
+  return { kind: 'files', map };
+}
+
+// paths added or touched between two snapshots, newest-looking first
+export function diffSnapshots(before, after, limit = 12) {
+  const out = [];
+  for (const [file, mark] of after.map) {
+    if (before.map.get(file) !== mark) out.push(file);
+  }
+  return out.slice(0, limit);
+}
+
 // The lines an agent needs to pick up where the session is, short enough that it
 // does not re-read everything: what was asked, and how it was answered.
 export function briefFrom(history, { maxChars = 1200, perLine = 160 } = {}) {
@@ -106,7 +153,7 @@ const live = new Map();
 // agents already told what happened earlier in this session
 let briefed = new Set();
 
-async function open(agent, cwd, model, { onUpdate, onPermission }) {
+async function open(agent, cwd, model, { onUpdate, onPermission, env }) {
   const key = agent.id + '|' + model + '|' + cwd;
   const cached = live.get(key);
   if (cached) return cached;
@@ -116,7 +163,7 @@ async function open(agent, cwd, model, { onUpdate, onPermission }) {
   }
   let connected;
   try {
-    connected = await connect({ command: where.command, args: agent.args, cwd, onUpdate, onPermission, terminalAuth: false });
+    connected = await connect({ command: where.command, args: agent.args, cwd, onUpdate, onPermission, terminalAuth: false, env });
   } catch (err) {
     // inside a session there is no room for the pick-a-sign-in prompt, so name the
     // exact command that fixes it instead of the raw protocol error
@@ -152,7 +199,7 @@ export function closeAcp() {
 
 // Run one turn through an agent. Returns the same shape runObjective returns, so
 // the session renders and stores it the same way.
-export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, signal, history = [] }) {
+export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, signal, history = [], env }) {
   const route = acpRoute(model);
   if (!route) throw new Error('not an agent model: ' + model);
   const { agent, model: modelId } = route;
@@ -184,7 +231,8 @@ export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, si
     if (verdict) return once?.optionId ?? always?.optionId ?? null;
     return reject?.optionId ?? null;
   };
-  const client = await open(agent, cwd, modelId, { onUpdate, onPermission });
+  const before = snapshot(cwd);
+  const client = await open(agent, cwd, modelId, { onUpdate, onPermission, env });
   // the agent keeps its own conversation from here, so it is told the session's
   // story once, in a few lines, instead of being handed the whole transcript
   const brief = briefed.has(client) ? '' : briefFrom(history);
@@ -197,10 +245,10 @@ export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, si
   try {
     hooks.onText?.('');
     const res = await client.prompt(payload);
-    return { answer: answer.trim(), changed: [], ran: [], usage: null, stopReason: res?.stopReason ?? 'end_turn' };
+    return { answer: answer.trim(), changed: diffSnapshots(before, snapshot(cwd)), ran: [], usage: null, stopReason: res?.stopReason ?? 'end_turn' };
   } catch (err) {
     if (signal?.aborted || err?.code === 'cancelled') {
-      return { answer: answer.trim(), changed: [], ran: [], usage: null, aborted: true, stopReason: 'stopped' };
+      return { answer: answer.trim(), changed: diffSnapshots(before, snapshot(cwd)), ran: [], usage: null, aborted: true, stopReason: 'stopped' };
     }
     throw err;
   } finally {
