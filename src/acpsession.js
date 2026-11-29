@@ -80,9 +80,31 @@ export async function acpModels({ cwd = process.cwd(), fresh = false } = {}) {
   return out;
 }
 
+// The lines an agent needs to pick up where the session is, short enough that it
+// does not re-read everything: what was asked, and how it was answered.
+export function briefFrom(history, { maxChars = 1200, perLine = 160 } = {}) {
+  const lines = [];
+  for (const m of (history ?? []).slice(-12)) {
+    const text = String(m?.content ?? '').replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    lines.push('- ' + (m.role === 'user' ? 'asked' : 'answered') + ': ' + (text.length > perLine ? text.slice(0, perLine - 1) + '…' : text));
+  }
+  // keep the newest lines that fit, since the last turns say where the work is
+  const kept = [];
+  let size = 0;
+  for (const line of lines.reverse()) {
+    if (size + line.length > maxChars) break;
+    kept.unshift(line);
+    size += line.length + 1;
+  }
+  return kept.join('\n');
+}
+
 // One live agent per (agent, model) for the life of the session: a follow-up then
 // keeps the agent's own conversation instead of starting over.
 const live = new Map();
+// agents already told what happened earlier in this session
+let briefed = new Set();
 
 async function open(agent, cwd, model, { onUpdate, onPermission }) {
   const key = agent.id + '|' + model + '|' + cwd;
@@ -125,11 +147,12 @@ async function open(agent, cwd, model, { onUpdate, onPermission }) {
 export function closeAcp() {
   for (const client of live.values()) client.stop();
   live.clear();
+  briefed.clear();
 }
 
 // Run one turn through an agent. Returns the same shape runObjective returns, so
 // the session renders and stores it the same way.
-export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, signal }) {
+export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, signal, history = [] }) {
   const route = acpRoute(model);
   if (!route) throw new Error('not an agent model: ' + model);
   const { agent, model: modelId } = route;
@@ -162,11 +185,18 @@ export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, si
     return reject?.optionId ?? null;
   };
   const client = await open(agent, cwd, modelId, { onUpdate, onPermission });
+  // the agent keeps its own conversation from here, so it is told the session's
+  // story once, in a few lines, instead of being handed the whole transcript
+  const brief = briefed.has(client) ? '' : briefFrom(history);
+  const payload = brief
+    ? 'Earlier in this session (context only, do not repeat it):\n' + brief + '\n\nNow: ' + text
+    : text;
+  briefed.add(client);
   const stop = () => client.cancel();
   signal?.addEventListener('abort', stop, { once: true });
   try {
     hooks.onText?.('');
-    const res = await client.prompt(text);
+    const res = await client.prompt(payload);
     return { answer: answer.trim(), changed: [], ran: [], usage: null, stopReason: res?.stopReason ?? 'end_turn' };
   } catch (err) {
     if (signal?.aborted || err?.code === 'cancelled') {

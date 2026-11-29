@@ -2215,6 +2215,7 @@ fs.rmSync(CFG, { recursive: true, force: true });
 // ── ACP: drive another agent over the Agent Client Protocol (fake agent, spec v1) ──
 {
   const acp = await import(pathToFileURL(path.join(ROOT, 'src', 'acp.js')).href);
+  const acpSession = await import(pathToFileURL(path.join(ROOT, 'src', 'acpsession.js')).href);
   const FAKE = path.join(ROOT, 'test', 'fixtures', 'fake-acp.mjs');
   const logFile = path.join(TMP, 'acp-log.jsonl');
   const readLog = () => { try { return fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; } };
@@ -2300,6 +2301,42 @@ fs.rmSync(CFG, { recursive: true, force: true });
     s.agent.stop();
     check('acp: junk lines between messages are ignored',
       res2?.stopReason === 'end_turn' && seen2.filter(d => d?.stream).map(d => d.text).join('').includes('ECHO:hi'));
+  }
+
+  // an agent is told the session's story once, in a few lines, not the whole transcript
+  {
+    fs.rmSync(logFile, { force: true });
+    const long = 'x'.repeat(5000);
+    const story = [
+      { role: 'user', content: 'first ask' },
+      { role: 'assistant', content: 'first answer' },
+      { role: 'user', content: long },
+      { role: 'assistant', content: 'second answer' }
+    ];
+    // acpTurn is the path a session takes, so drive it with the fake agent on PATH
+    // its own path entry, since this block runs before the cli ones build theirs
+    const acpBin = fs.mkdtempSync(path.join(TMP, 'briefbin-'));
+    fs.writeFileSync(path.join(acpBin, 'opencode'), '#!/bin/sh\nexec "' + process.execPath + '" "' + FAKE + '"\n', { mode: 0o755 });
+    const before = process.env.PATH;
+    const beforeLog = process.env.FAKE_ACP_LOG;
+    process.env.PATH = acpBin + path.delimiter + before;
+    process.env.FAKE_ACP_LOG = logFile;
+    try {
+      await acpSession.acpTurn({ model: 'oc:fake-1', text: 'now do the next thing', cwd: TMP, history: story, hooks: {} });
+      await acpSession.acpTurn({ model: 'oc:fake-1', text: 'and one more', cwd: TMP, history: story, hooks: {} });
+    } finally {
+      acpSession.closeAcp();
+      process.env.PATH = before;
+      if (beforeLog === undefined) delete process.env.FAKE_ACP_LOG;
+      else process.env.FAKE_ACP_LOG = beforeLog;
+    }
+    const prompts = fs.readFileSync(logFile, 'utf8').trim().split(String.fromCharCode(10)).map(l => JSON.parse(l)).filter(m => m.method === 'session/prompt').map(m => m.params.prompt[0].text);
+    const brief = acpSession.briefFrom(story);
+    check('acp: the session brief is short and keeps the newest lines',
+      brief.includes('asked: first ask') && brief.includes('answered: second answer') && brief.length < 1300 && !brief.includes(long), brief.slice(0, 200));
+    check('acp: the first agent prompt carries the brief, follow-ups do not repeat it',
+      prompts.length === 2 && prompts[0].includes('Earlier in this session') && prompts[0].includes('first ask')
+        && prompts[0].includes('now do the next thing') && prompts[1] === 'and one more', JSON.stringify(prompts).slice(0, 400));
   }
 
   // auth_required: sign in through authenticate, then the session opens

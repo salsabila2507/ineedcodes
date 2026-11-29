@@ -863,7 +863,7 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
       const route = acpRoute(state.model);
       if (route) activeRun = new AbortController();
       const res = route
-        ? await acpTurn({ model: state.model, text: input, cwd: process.cwd(), hooks, signal: activeRun?.signal })
+        ? await acpTurn({ model: state.model, text: input, cwd: process.cwd(), hooks, signal: activeRun?.signal, history })
         : await runObjective(state, input, process.cwd(), history, hooks);
       // kill a pending stream flush before painting the verdict, or it would
       // truncate the chat back past the Done line
