@@ -289,6 +289,17 @@ if (args[0] === 'acp') {
     endLine();
     console.log(dim(tidy(d.line)));
   };
+  // shared by the one-shot fallback: the same rendering as the chat
+  const streamHooks = {
+    onDelta: t => { process.stdout.write(t); printed += t; },
+    onAcpLine: line => { endLine(); console.log(dim(tidy(line))); },
+    onPermission,
+    onApprove: undefined,
+    onFallback: (next, err) => {
+      endLine();
+      console.log(dim('  ' + (err ? 'that agent could not finish, trying ' + next : 'answered by ' + next)));
+    }
+  };
   const chooseAuth = async methods => {
     if (!ask) return null;
     console.log(yellow('  ' + agent.name + ' wants you to sign in first.'));
@@ -374,7 +385,13 @@ if (args[0] === 'acp') {
     if (modelArg) await chooseOption(optionOf('model'), modelArg);
     if (modeArg) await chooseOption(optionOf('mode'), modeArg);
     if (oneShot) {
-      await send(oneShot);
+      // one task: if this agent cannot finish it, the next installed agent tries,
+      // so a broken agent never means a lost task
+      const { acpTurn } = await import('./acpsession.js');
+      const chosen = optionOf('model')?.currentValue ?? '';
+      if (chosen) await acpTurn({ model: agent.short + ':' + chosen, text: oneShot, cwd: acpCwd, hooks: streamHooks });
+      else await send(oneShot);
+      endLine();
     } else if (!ask) {
       console.error(red('  Give a task: ') + 'ineed acp ' + agent.id + ' "<task>"' + dim('  (chat needs a terminal)'));
       process.exitCode = 1;

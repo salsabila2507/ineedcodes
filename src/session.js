@@ -751,6 +751,11 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
         say(fmtResultLine(lastToolName ?? '', out));
       },
       onText: t => { stop(); },
+      onFallback: (next, err) => {
+        stop();
+        if (err) say(T.muted('  ◇ that agent could not finish (' + trunc(String(err.message ?? err), 50) + '), trying ') + T.text(next));
+        else say(T.muted('  ◇ answered by ') + T.text(next));
+      },
       onAcpLine: line => {
         stop();
         // an agent names its tools in its own words: keep one screen line

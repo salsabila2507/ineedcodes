@@ -2459,6 +2459,36 @@ if (process.platform !== 'win32') {
       /agents: .*\boc\b/.test(out) && out.includes('oc:fake-1'), out.slice(-700));
   }
   {
+    // the chosen agent dies mid-turn: the next installed agent finishes the task
+    const broken = fs.mkdtempSync(path.join(TMP, 'brokenbin-'));
+    const shim = (name, mode) => fs.writeFileSync(path.join(broken, name),
+      '#!/bin/sh\nFAKE_ACP_MODE=' + mode + ' exec "' + process.execPath + '" "' + path.join(ROOT, 'test', 'fixtures', 'fake-acp.mjs') + '"\n', { mode: 0o755 });
+    shim('opencode', 'die');
+    shim('goose', '');
+    const { code, out } = await run(['acp', 'oc', 'finish this'], { fakePath: broken });
+    check('cli acp: a broken agent hands the same task to the next one',
+      code === 0 && out.includes('could not finish') && out.includes('ECHO:finish this'), out.slice(-400));
+  }
+  {
+    // an agent Google would only allow with a person at the keyboard is never a fallback
+    const only = fs.mkdtempSync(path.join(TMP, 'onlybin-'));
+    for (const name of ['agy', 'goose']) {
+      fs.writeFileSync(path.join(only, name), '#!/bin/sh\nexec "' + process.execPath + '" "' + path.join(ROOT, 'test', 'fixtures', 'fake-acp.mjs') + '"\n', { mode: 0o755 });
+    }
+    const acpSession = await import(pathToFileURL(path.join(ROOT, 'src', 'acpsession.js')).href);
+    const beforePath = process.env.PATH;
+    process.env.PATH = only + path.delimiter + beforePath;
+    try {
+      const chain = await acpSession.fallbackChain('oc:fake-1', { cwd: TMP, fresh: true });
+      check('acp: the fallback list skips an agent that needs a person driving',
+        !chain.some(id => id.startsWith('agy:')) && chain.some(id => id.startsWith('gs:')), JSON.stringify(chain));
+    } finally {
+      process.env.PATH = beforePath;
+      acpSession.closeAcp();
+    }
+  }
+
+  {
     // a saved agent model runs the turn inside that agent, not through the provider
     fs.rmSync(logFile, { force: true });
     const { server, port } = await mock('default');

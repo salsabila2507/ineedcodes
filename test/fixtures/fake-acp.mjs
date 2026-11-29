@@ -81,6 +81,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
       const text = msg.params.prompt.map(b => b.text).join('');
       if (mode === 'hang') return; // no answer, no updates: a stuck agent
       if (mode === 'write') fs.writeFileSync('made-by-agent.txt', 'from the agent\n');
+      if (mode === 'empty') return reply({ stopReason: 'end_turn' });
       if (mode === 'stderr') {
         for (let i = 0; i < 500; i++) process.stderr.write('stderr line ' + i + ' ' + 'x'.repeat(80) + '\n');
       }

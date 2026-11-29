@@ -127,6 +127,33 @@ export function diffSnapshots(before, after, limit = 12) {
   return out.slice(0, limit);
 }
 
+// Agents to try, in order: the one the user picked, then the others on this
+// machine. An agent Google allows only in a person-driven session is never a
+// fallback, because a fallback is by definition not a person choosing it.
+export async function fallbackChain(model, { cwd = process.cwd(), fresh = false } = {}) {
+  const chain = [String(model)];
+  const first = acpRoute(model);
+  if (!first) return chain;
+  const wanted = first.model;
+  for (const agent of detect()) {
+    if (!agent.found || agent.personOnly || agent.id === first.agent.id) continue;
+    const catalog = await catalogFor(agent.id, { cwd, fresh }).catch(() => null);
+    const values = (catalog?.models ?? []).map(m => m.value);
+    if (!values.length) continue;
+    chain.push(agent.short + ':' + (values.includes(wanted) ? wanted : values[0]));
+  }
+  return chain;
+}
+
+// a failure that means "this agent cannot do it", as opposed to the user
+// cancelling or refusing, which must stop everything
+const triesAnother = err => {
+  if (!err) return false;
+  if (err.code === 'cancelled') return false;
+  if (err.retryWithAnotherAgent === false) return false;
+  return true;
+};
+
 // The lines an agent needs to pick up where the session is, short enough that it
 // does not re-read everything: what was asked, and how it was answered.
 export function briefFrom(history, { maxChars = 1200, perLine = 160 } = {}) {
@@ -153,17 +180,28 @@ const live = new Map();
 // agents already told what happened earlier in this session
 let briefed = new Set();
 
+// A live agent keeps the handlers of whoever is driving the current turn, so a
+// second turn (or a fallback) is never served by the previous turn's closures.
 async function open(agent, cwd, model, { onUpdate, onPermission, env }) {
   const key = agent.id + '|' + model + '|' + cwd;
   const cached = live.get(key);
-  if (cached) return cached;
+  if (cached) {
+    cached.sink.onUpdate = onUpdate;
+    cached.sink.onPermission = onPermission;
+    return cached.client;
+  }
+  const sink = { onUpdate, onPermission };
+  const relay = {
+    onUpdate: update => sink.onUpdate?.(update),
+    onPermission: params => (sink.onPermission ?? (async () => null))(params)
+  };
   const where = detect([agent])[0];
   if (!where?.found) {
     throw new Error(agent.name + ' is not installed here (no "' + agent.commands.join('" or "') + '"). Type /model to pick another model, or run ineed acp ' + agent.short);
   }
   let connected;
   try {
-    connected = await connect({ command: where.command, args: agent.args, cwd, onUpdate, onPermission, terminalAuth: false, env });
+    connected = await connect({ command: where.command, args: agent.args, cwd, onUpdate: relay.onUpdate, onPermission: relay.onPermission, terminalAuth: false, env });
   } catch (err) {
     // inside a session there is no room for the pick-a-sign-in prompt, so name the
     // exact command that fixes it instead of the raw protocol error
@@ -187,19 +225,19 @@ async function open(agent, cwd, model, { onUpdate, onPermission, env }) {
     }
     if (option.currentValue !== model) await client.setConfig(option.id, model);
   }
-  live.set(key, client);
+  live.set(key, { client, sink });
   return client;
 }
 
 export function closeAcp() {
-  for (const client of live.values()) client.stop();
+  for (const { client } of live.values()) client.stop();
   live.clear();
   briefed.clear();
 }
 
 // Run one turn through an agent. Returns the same shape runObjective returns, so
 // the session renders and stores it the same way.
-export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, signal, history = [], env }) {
+async function attempt({ model, text, cwd, hooks, signal, history, env }) {
   const route = acpRoute(model);
   if (!route) throw new Error('not an agent model: ' + model);
   const { agent, model: modelId } = route;
@@ -213,6 +251,12 @@ export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, si
   // the agent's permission questions land on the same approval prompt ineed uses
   const onPermission = async params => {
     const options = params?.options ?? [];
+    // a caller that already decides permissions (the acp chat) answers directly
+    if (hooks.onPermission) {
+      let pick = null;
+      try { pick = await hooks.onPermission(params); } catch { pick = null; }
+      return options.find(o => o.optionId === pick)?.optionId ?? null;
+    }
     // the saved permissions mean the same here as inside ineed's own agent
     if (hooks.acpAutoAllow) return (options.find(o => o.kind === 'allow_always') ?? options.find(o => o.kind === 'allow_once'))?.optionId ?? null;
     const always = options.find(o => o.kind === 'allow_always');
@@ -254,4 +298,28 @@ export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, si
   } finally {
     signal?.removeEventListener('abort', stop);
   }
+}
+
+// One turn, with the agent the user picked first. If that agent cannot finish,
+// the same task is tried on the next agent this machine has, and the user is told
+// which one answered: a broken agent should never be the end of the work.
+export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, signal, history = [], env, fallback = true }) {
+  const chain = fallback ? await fallbackChain(model, { cwd }).catch(() => [model]) : [model];
+  let last = null;
+  for (let i = 0; i < chain.length; i++) {
+    const candidate = chain[i];
+    try {
+      const result = await attempt({ model: candidate, text, cwd, hooks, signal, history, env });
+      if (!String(result.answer ?? '').trim() && result.stopReason !== 'cancelled') {
+        throw new Error('the agent finished without an answer');
+      }
+      if (i > 0) hooks.onFallback?.(candidate, null);
+      return result;
+    } catch (err) {
+      last = err;
+      if (signal?.aborted || !triesAnother(err) || i === chain.length - 1) throw err;
+      hooks.onFallback?.(chain[i + 1], err);
+    }
+  }
+  throw last ?? new Error('no agent could run this');
 }
