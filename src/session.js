@@ -1769,7 +1769,10 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
 
   const plainPrompt = () => {
     if (closed || rlClosed) return;   // a closed readline cannot take a prompt
-    const branch = currentBranch(process.cwd());
+    // the branch is context, not a headline: its last name part only, and none
+    // on main, so a long branch never eats the line you are typing on
+    const full = currentBranch(process.cwd());
+    const branch = full && !['main', 'master'].includes(full) ? full.split('/').pop() : null;
     const tok = usage.input || usage.output ? ` ${usage.output >= 1000 ? (usage.output / 1000).toFixed(1) + 'k' : usage.output} tok` : '';
     rl.setPrompt(`\n[${mode}/${state.reasoning}] ${bold(green('ineed'))}${branch ? ' ' + gray('(' + branch + ')') : ''}${tok} ${green(legacyConsole ? '>' : '❯')} `);
     // keep the cursor where the user left it: text typed during the task stays
