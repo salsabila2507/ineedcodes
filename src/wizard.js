@@ -76,7 +76,10 @@ export async function wizard(ask, { fromCommand = false, save = true, modelSuffi
   // the saved model-list filter decides what this wizard shows, never what counts
   // as a valid model: a typed id is still accepted as-is
   const shownModels = list => filterModels(list, modelSuffix);
-  const inputEnded = () => process.stdin.readableEnded === true && !process.stdout.isTTY;
+  // EOF must stop the wizard even on a terminal, where Ctrl+D ends readline but
+  // leaves stdout a TTY: that combination used to re-prompt with no input forever
+  let endedAnswers = 0;
+  const inputEnded = () => process.stdin.readableEnded === true || process.stdin.destroyed === true || endedAnswers >= 2;
   const abortIfEnded = () => { if (inputEnded()) throw Object.assign(new Error('Setup aborted: input ended.'), { aborted: true }); };
 
   console.log('');
@@ -126,6 +129,7 @@ export async function wizard(ask, { fromCommand = false, save = true, modelSuffi
   let apiKey = '';
   while (apiKey === '') {
     apiKey = await ask('2. API key (input hidden): ', { secret: true });
+    endedAnswers = apiKey === '' ? endedAnswers + 1 : 0;
     if (apiKey === '') {
       // local servers (Ollama, LM Studio) accept any value, so let the user pass
       if (isLocal) { apiKey = 'local'; break; }

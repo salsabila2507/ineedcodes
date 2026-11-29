@@ -21,6 +21,7 @@ import { spawnSync } from 'node:child_process';
 import { mcpConfigured } from './mcp.js';
 import { listSkills, findSkill, devKeyword } from './skills.js';
 import { runInit } from './init.js';
+import { acpRoute, acpModels, acpTurn, closeAcp, resetAgents } from './acpsession.js';
 
 function currentBranch(cwd) {
   const r = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, encoding: 'utf8' });
@@ -171,6 +172,13 @@ export function fmtResultLine(toolName, out) {
 
 // 'openai/glm-5.3-flash' -> 'GLM 5.3 Flash' (compact label for the composer corner)
 function prettyModel(model) {
+  const route = acpRoute(model);
+  if (route) {
+    const name = route.model.split(/[-_]/).filter(Boolean)
+      .map(w => (/^[a-z]{1,3}$/.test(w) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1)))
+      .join(' ');
+    return route.agent.short + ' · ' + name;
+  }
   const tail = String(model || '').split('/').pop();
   return tail
     .split(/[-_]/)
@@ -243,12 +251,22 @@ function wrapPlain(t, width) {
   const out = [];
   for (const raw of String(t).split('\n')) {
     if (raw === '') { out.push(''); continue; }
-    for (let i = 0; i < raw.length; i += width) out.push(raw.slice(i, i + width));
+    // by display width, not by code units: a wide glyph takes two columns and
+    // slicing by count pushed the row past the terminal and over the status bar
+    let line = '';
+    let used = 0;
+    for (const ch of raw) {
+      const w = cpWidth(ch) || 0;
+      if (used + w > width && line) { out.push(line); line = ''; used = 0; }
+      line += ch;
+      used += w;
+    }
+    out.push(line);
   }
   return out;
 }
 
-export async function startSession(cfg, { fresh = false, resume = null } = {}) {
+export async function startSession(cfg, { fresh = false, resume = null, resumeId = null } = {}) {
   const state = normalize(cfg);
   setTheme(state.theme);   // theme tokens color the whole TUI from the first paint
   let history = resume?.length ? [...resume] : [];
@@ -285,7 +303,9 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
   const workerWork = new Map();   // worker id -> what it is doing right now
   let lastProgressAt = 0;        // plain-mode progress throttle
   let activeOp = null;   // in-flight /model or /compact, so Ctrl+C can cancel it
-  let sessionId = null;
+  // a resumed conversation keeps its identity, so saving it again updates the same
+  // file instead of writing a second copy next to it
+  let sessionId = resumeId ?? null;
   let lastBoost = null;
   let usage = { input: 0, output: 0 };
   // cost visibility: people cannot budget what they cannot see. Tokens are
@@ -443,6 +463,8 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
 
   function doExit() {
     closed = true;
+    // an agent started for an ACP model outlives no session
+    closeAcp();
     // a killed process must never leave the terminal in alt-screen with a
     // hidden cursor, so restore it on the way out no matter how we got here
     try { if (TUI) { screen.resetRegion(); screen.exit(); } } catch {}
@@ -520,7 +542,17 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
     // the server's full catalog stays the truth (a saved model is valid even when
     // the filter hides it); the filter only decides what is shown here. The
     // picker scrolls, so nothing is hidden beyond a fixed slice
-    const list = filterModels(models, state.modelSuffix);
+    let list = filterModels(models, state.modelSuffix);
+    // every agent this computer has signed in adds its own models to the same
+    // list: picking one runs that turn through the agent, no API key needed
+    const acpList = await acpModels().catch(() => []);
+    const acpShown = state.modelSuffix
+      ? acpList.filter(m => m.id.toLowerCase().endsWith(state.modelSuffix.toLowerCase()))
+      : acpList;
+    if (acpShown.length) {
+      list = [...list, ...acpShown.map(m => m.id)];
+      say(T.muted('   agents: ' + [...new Set(acpShown.map(m => m.short))].join(', ') + ' (pick one, or type its id)'));
+    }
     if (list.length === 0) {
       say(yellow(`   No model name ends with "${state.modelSuffix}".`) + T.muted(' Change or clear the filter: /config models <ending>, or /config models off'));
       return;
@@ -731,6 +763,17 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
         say(fmtResultLine(lastToolName ?? '', out));
       },
       onText: t => { stop(); },
+      onFallback: (next, err) => {
+        stop();
+        if (err) say(T.muted('  ◇ that agent could not finish (' + trunc(String(err.message ?? err), 50) + '), trying ') + T.text(next));
+        else say(T.muted('  ◇ answered by ') + T.text(next));
+      },
+      onAcpLine: line => {
+        stop();
+        // an agent names its tools in its own words: keep one screen line
+        const width = Math.max(20, (process.stdout.columns || 80) - 4);
+        say(T.muted(trunc(String(line).replace(/^\s+/, '  '), width)));
+      },
       onDelta: chunk => {
         // stream into the chat buffer; the full text lands on flushStreamed()
         lastStreamedForHooks += chunk;
@@ -788,10 +831,10 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
         const detail = input2?.command ? String(input2.command)
           : input2?.url ? String(input2.url)
           : input2?.path ? String(input2.path)
-          : trunc(JSON.stringify(input2 ?? {}), 90);
+          : (input2 && Object.keys(input2).length ? trunc(JSON.stringify(input2), 90) : '');
         const overwrites = (name === 'write_file' || name === 'copy_file' || name === 'move_file') && input2?.path
           && fs.existsSync(path.resolve(process.cwd(), String(input2.path))) ? T.warning('  (overwrites an existing file)') : '';
-        say(T.warning('  ⚠ approval needed') + ' ' + T.command(name) + T.muted(' ' + detail) + overwrites);
+        say(T.warning('  ⚠ approval needed') + ' ' + T.command(name) + (detail ? T.muted(' ' + detail) : '') + overwrites);
         const a = await ask('     [y] once (Enter) · [a] this session · [s] always (save) · [n] no: ', { onEof: 'n' });
         const c = a.trim().toLowerCase();
         if (c === 's' || c === 'save' || c === 'simpan') {
@@ -812,6 +855,7 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
         return false;
       },
       approved,
+      acpAutoAllow: state.permEdit === 'allow' && state.permShell === 'allow',
       onRunStart: c => { activeRun = c; },
       onRunEnd: () => { activeRun = null; stop(); }
     };
@@ -833,7 +877,11 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
     lastProgressAt = 0;
     let retrying = false;   // the retry's own finally owns the cleanup then
     try {
-      const res = await runObjective(state, input, process.cwd(), history, hooks);
+      const route = acpRoute(state.model);
+      if (route) activeRun = new AbortController();
+      const res = route
+        ? await acpTurn({ model: state.model, text: input, cwd: process.cwd(), hooks, signal: activeRun?.signal, history })
+        : await runObjective(state, input, process.cwd(), history, hooks);
       // kill a pending stream flush before painting the verdict, or it would
       // truncate the chat back past the Done line
       if (streamFlushTimer) { clearTimeout(streamFlushTimer); streamFlushTimer = null; }
@@ -1123,7 +1171,11 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
       say(red('  No theme named ' + t + '.'));
     },
     '/clear': async () => {
+      resetAgents();   // an agent that remembers the old conversation must go too
       history = [];
+      chatLines.length = 0;   // what is on screen is part of the conversation
+      resetStream();
+      if (TUI) redrawChat();
       if (sessionId) {
         const savedId = sessionId;
         sessionId = null;
@@ -1192,6 +1244,12 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
       if (setting === 'shell' && ['allow', 'ask'].includes(value)) { Object.assign(state, normalize({ ...state, permShell: value })); persist(); say(green('  shell perm: ' + value)); return; }
       if (setting === 'models' || setting === 'modelsuffix') {
         const v = parts.slice(1).join(' ').trim();
+        // with no value, report; clearing needs an explicit off/all/none
+        if (!v) {
+          say(dim('  model list filter: ') + (state.modelSuffix ? bold(state.modelSuffix) : 'all models')
+            + dim('  set: /config models <ending>  clear: /config models off'));
+          return;
+        }
         applyModelSuffix(/^(off|all|none|-)$/i.test(v) ? '' : v);
         return;
       }
@@ -1418,7 +1476,18 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
       busy = true;
       say(dim('   Compacting conversation...'));
       const before = history.reduce((n, m) => n + (m.content?.length ?? 0) + 24, 0);
-      history = await compactHistory(state, history, { force: true, onNote: n => say(dim('  ◇ ' + n)) });
+      // its own controller: without one, Ctrl+C here quit the app mid-compaction
+      const cop = new AbortController();
+      activeOp = cop;
+      try {
+        history = await compactHistory(state, history, { force: true, signal: cop.signal, onNote: n => say(dim('  ◇ ' + n)) });
+      } catch (err) {
+        busy = false;
+        say(cop.signal.aborted ? dim('   Compaction cancelled.') : red('  ✗ ' + String(err?.message ?? err)));
+        return afterTask();
+      } finally {
+        if (activeOp === cop) activeOp = null;
+      }
       const after = history.reduce((n, m) => n + (m.content?.length ?? 0) + 24, 0);
       say(after < before ? green(`   Compact: ${(before / 1024).toFixed(1)}k -> ${(after / 1024).toFixed(1)}k chars.`) : dim('   Conversation too small to compact further.'));
       busy = false;
@@ -1558,6 +1627,7 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
       return;
     }
     if (input === '/new') {
+      resetAgents();
       let code = null;
       if (history.length) {
         try { code = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, history }); } catch {}
@@ -1571,6 +1641,7 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
       return;
     }
     if (input === '/resume' || input.startsWith('/resume ')) {
+      resetAgents();
       const codeArg = input === '/resume' ? '' : input.slice(8).trim();
       busy = true;
       const list = listSessions();
@@ -1650,7 +1721,14 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
         setTheme(state.theme);
         say(green('Ready. ' + state.provider + ' -> ' + state.model));
         if (TUI) layout();
-      } catch { busy = false; say(red('Setup aborted. Nothing changed.')); return afterTask(); }
+      } catch {
+        busy = false;
+        say(red('Setup aborted. Nothing changed.'));
+        // a hidden answer that was cancelled stays in rl.line, and the next
+        // prompt would paint it in the clear
+        clearQuestionLine();
+        return afterTask();
+      }
       busy = false;
       return afterTask();
     }
@@ -1687,6 +1765,12 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
     // to memorize /provider or /model before their first task
     const shortcut = shortcutCommand(input);
     if (shortcut) return handle(shortcut);
+    // a slash command that matched nothing is a typo, not a task: sending it to the
+    // model costs money and can end in a tool call the user never asked for
+    if (input.startsWith('/') && !input.includes(' ')) {
+      say(red('  unknown command: ' + input) + dim('  /help lists them all.'));
+      return afterTask();
+    }
     return runTask(input);
   }
 
@@ -1743,7 +1827,10 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
 
   const plainPrompt = () => {
     if (closed || rlClosed) return;   // a closed readline cannot take a prompt
-    const branch = currentBranch(process.cwd());
+    // the branch is context, not a headline: its last name part only, and none
+    // on main, so a long branch never eats the line you are typing on
+    const full = currentBranch(process.cwd());
+    const branch = full && !['main', 'master'].includes(full) ? full.split('/').pop() : null;
     const tok = usage.input || usage.output ? ` ${usage.output >= 1000 ? (usage.output / 1000).toFixed(1) + 'k' : usage.output} tok` : '';
     rl.setPrompt(`\n[${mode}/${state.reasoning}] ${bold(green('ineed'))}${branch ? ' ' + gray('(' + branch + ')') : ''}${tok} ${green(legacyConsole ? '>' : '❯')} `);
     // keep the cursor where the user left it: text typed during the task stays
@@ -2022,6 +2109,16 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
   function scrollRegion() {
     screen.region(chatTop, chatBot);
     screen.at(chatBot, 1);
+  }
+
+  // drops whatever a cancelled question left on the line, in both modes
+  function clearQuestionLine() {
+    try { rl.line = ''; } catch {}
+    try { stagedPaste = ''; } catch {}
+    try { typedAhead = ''; } catch {}
+    try { drawInputBox(); } catch {}
+    // readline repaints its own buffer: ask it to redraw the now-empty line
+    try { rl._refreshLine?.(); } catch {}
   }
 
   function redrawChat() {
@@ -2354,7 +2451,10 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
     if (key.name === 'backspace') typedAhead = typedAhead.slice(0, -1);
     else if (ENTER(key)) { typedAhead = ''; if (menuOpen) clearMenu(); }
     else if (key.ctrl || !ch || ch < ' ') { forward(); return; }
-    else typedAhead += ch;
+    // while a question owns the line (an approval, a hidden key, a name), the
+    // characters belong to that question and must never be painted or kept
+    else if (!askPending) typedAhead += ch;
+    else { forward(); return; }
     drawInputBox();
     updateMenu(typedAhead);
     scrollRegion();

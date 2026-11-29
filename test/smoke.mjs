@@ -939,9 +939,10 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
 // ── web: fetch_url + honest search ──
 {
   const { default: http } = await import('node:http');
-  const webPort = 58888;
   const wsrv = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<html><body><h1>FAKE-WEB-CONTENT</h1></body></html>'); });
-  await new Promise(r => wsrv.listen(webPort, '127.0.0.1', r));
+  // any free port: a fixed one collides with whatever else the machine runs
+  await new Promise(r => wsrv.listen(0, '127.0.0.1', r));
+  const webPort = wsrv.address().port;
   process.env.FAKE_WEB_PORT = String(webPort);
   const { code, out } = await oneShot('webfetch', 'fetch the page');
   check('web: fetch_url reads a page', code === 0 && out.includes('WEBFETCH-VERIFIED'), out.slice(-300));
@@ -1203,6 +1204,45 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   server.close();
 }
 
+// ── regressions found by the repo-wide review ──
+{
+  const { runTool } = await import('../src/tools.js');
+  const dir = fs.mkdtempSync(path.join(TMP, 'review-'));
+  // a replacement holding $& must go in as text, not as a regex substitution
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'aaa\nBBB\nccc\nddd\n');
+  const edited = runTool('edit_file', { path: 'a.txt', search: 'BBB', replace: "value=$'" }, dir);
+  const after = fs.readFileSync(path.join(dir, 'a.txt'), 'utf8');
+  check('tools: edit_file inserts the replacement literally, dollars and quotes included',
+    after === "aaa\nvalue=$'\nccc\nddd\n" && /Edited/.test(edited.output), JSON.stringify(after));
+
+  // write_file without content must not empty the file
+  fs.writeFileSync(path.join(dir, 'b.txt'), 'keep me\n');
+  const noContent = runTool('write_file', { path: 'b.txt' }, dir);
+  check('tools: write_file without a content string refuses instead of truncating',
+    fs.readFileSync(path.join(dir, 'b.txt'), 'utf8') === 'keep me\n' && /content/.test(noContent.output), noContent.output);
+
+  // /re/i used to throw on the doubled flag and then match nothing
+  fs.writeFileSync(path.join(dir, 'c.txt'), 'Hello World\n');
+  const found = runTool('search_text', { pattern: '/hello/i' }, dir);
+  check('tools: a case-insensitive regex pattern really matches', /c\.txt:1:/.test(found.output), found.output);
+}
+
+{
+  // the last SSE event may end without a newline; its text must not be lost
+  const { chat } = await import('../src/provider.js');
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n');
+    res.end('data: {"choices":[{"delta":{"content":" world"}}]}');
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const cfg = { baseUrl: 'http://127.0.0.1:' + srv.address().port + '/v1', apiKey: 'k', model: 'm', stream: true };
+  const answer = await chat(cfg, [{ role: 'user', content: 'hi' }], [], null, null, null).catch(e => 'ERR ' + e.message);
+  srv.close();
+  check('provider: a final event with no trailing newline still counts',
+    typeof answer === 'object' && answer?.content === 'Hello world', JSON.stringify(answer).slice(0, 200));
+}
+
 // ── remote control: the same task queue behind HTTP and Telegram ──
 {
   const { createHost, startHttp, startTelegram } = await import('../src/serve.js');
@@ -1214,9 +1254,13 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   const host = createHost(cfg, { cwd: work, onEvent: e => events.push(e.type) });
   const http1 = await startHttp(host, { port: 0, token: 't0k' });
   const base = 'http://127.0.0.1:' + http1.port;
-  const health = await fetch(base + '/health').then(r => r.json());
-  check('serve: /health answers without a token and names the folder and model',
-    health.ok === true && health.cwd === work && health.model === 'mock-mini' && health.busy === false, JSON.stringify(health));
+  // a health check is not a public window into the machine: it needs the token like
+  // everything else, and it names neither the working folder nor the model
+  const healthOpen = await fetch(base + '/health');
+  const health = await fetch(base + '/health', { headers: { authorization: 'Bearer t0k' } }).then(r => r.json());
+  check('serve: /health needs the token and never names the folder or model',
+    healthOpen.status === 401 && health.ok === true && health.busy === false
+      && !('cwd' in health) && !('model' in health), healthOpen.status + ' ' + JSON.stringify(health));
   const denied = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"text":"hi"}' });
   check('serve: /task without the token is refused', denied.status === 401);
   const browser = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'text/plain', origin: 'https://evil.example' }, body: '{"text":"rm -rf ~"}' });
@@ -2211,6 +2255,309 @@ fs.rmSync(CFG, { recursive: true, force: true });
   if (kept) { g(['worktree', 'remove', '--force', kept]); }
   server.close();
 }
-fs.rmSync(TMP, { recursive: true, force: true });
+// ── ACP: drive another agent over the Agent Client Protocol (fake agent, spec v1) ──
+{
+  const acp = await import(pathToFileURL(path.join(ROOT, 'src', 'acp.js')).href);
+  const acpSession = await import(pathToFileURL(path.join(ROOT, 'src', 'acpsession.js')).href);
+  const FAKE = path.join(ROOT, 'test', 'fixtures', 'fake-acp.mjs');
+  const logFile = path.join(TMP, 'acp-log.jsonl');
+  const readLog = () => { try { return fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; } };
+  const env = mode => ({ ...process.env, FAKE_ACP_LOG: logFile, FAKE_ACP_MODE: mode });
+
+  // detect: PATH first, renamed adapters, then installer folders off PATH
+  const det = acp.detect(acp.AGENTS, { home: '/h', has: c => c === 'claude-code-acp', exists: p => p === path.join('/h', '.local', 'bin', 'agy') });
+  const byId = Object.fromEntries(det.map(a => [a.id, a]));
+  check('acp: detect finds the old claude adapter name and agy outside PATH',
+    byId.claude.found && byId.claude.command === 'claude-code-acp' && byId.antigravity.found && byId.antigravity.command === path.join('/h', '.local', 'bin', 'agy')
+      && !byId.opencode.found && byId.opencode.command === 'opencode', JSON.stringify(det.map(a => [a.id, a.found, a.command])));
+
+  // full turn: initialize, session/new, prompt, streamed updates, permission, unsupported client call
+  fs.rmSync(logFile, { force: true });
+  const updates = [];
+  let permAsked = null;
+  const { agent, info } = await acp.connect({
+    command: process.execPath, args: [FAKE], cwd: TMP, env: env(''),
+    onUpdate: u => updates.push(acp.describeUpdate(u)),
+    onPermission: async p => { permAsked = p; return 'no-once'; }
+  });
+  const res = await agent.prompt('hello');
+  agent.stop();
+  const text = updates.filter(u => u?.stream).map(u => u.text).join('');
+  const lines = updates.filter(u => u?.line).map(u => u.line);
+  const got = readLog();
+  const init = got.find(m => m.method === 'initialize');
+  const permAnswer = got.find(m => m.id === 1000);
+  const fsAnswer = got.find(m => m.id === 1001);
+  check('acp: initialize sends v1, ineed clientInfo, and no fs/terminal powers',
+    init?.params?.protocolVersion === 1 && init.params.clientInfo?.name === 'ineed' && init.params.clientCapabilities.fs.readTextFile === false
+      && init.params.clientCapabilities.terminal === false && info.agentInfo?.name === 'fake-acp', JSON.stringify(init));
+  check('acp: session/new carries cwd and an empty mcpServers list',
+    got.some(m => m.method === 'session/new' && m.params.cwd === TMP && Array.isArray(m.params.mcpServers) && m.params.mcpServers.length === 0), JSON.stringify(got));
+  check('acp: prompt is a text content block on the session the agent gave',
+    got.some(m => m.method === 'session/prompt' && m.params.sessionId === 'sess_fake_1' && m.params.prompt[0].type === 'text' && m.params.prompt[0].text === 'hello'), JSON.stringify(got));
+  check('acp: message chunks stream in order, thoughts stay hidden, tool lines show',
+    text === 'ECHO:hello PERM:no-once FS:-32601' && !text.includes('thinking') && lines[0].includes('Write notes.txt') && lines.some(l => l.includes('✗')),
+    JSON.stringify(updates));
+  check('acp: permission answer is {outcome:{outcome:"selected",optionId}} with the chosen option',
+    permAsked?.toolCall?.title === 'Write notes.txt' && permAnswer?.result?.outcome?.outcome === 'selected' && permAnswer.result.outcome.optionId === 'no-once', JSON.stringify(permAnswer));
+  check('acp: unsupported client call gets -32601, notifications get no reply, turn ends',
+    fsAnswer?.error?.code === -32601 && !got.some(m => m.id === undefined && m.method === undefined) && res?.stopReason === 'end_turn', JSON.stringify(got));
+
+  // a missing or made-up permission answer is "cancelled", never a guessed allow
+  for (const [name, pick] of [['null', null], ['unknown id', 'not-offered'], ['throws', 'THROW']]) {
+    fs.rmSync(logFile, { force: true });
+    const s = await acp.connect({ command: process.execPath, args: [FAKE], cwd: TMP, env: env(''), onPermission: async () => { if (pick === 'THROW') throw new Error('x'); return pick; } });
+    await s.agent.prompt('x');
+    s.agent.stop();
+    const ans = readLog().find(m => m.id === 1000);
+    check('acp: permission ' + name + ' answers cancelled', ans?.result?.outcome?.outcome === 'cancelled', JSON.stringify(ans));
+  }
+
+  // two questions at once are asked one after the other, and both get an answer
+  {
+    let active = 0, most = 0;
+    const asked = [];
+    const seen = [];
+    const s = await acp.connect({ command: process.execPath, args: [FAKE], cwd: TMP, env: env('double'),
+      onUpdate: u => { const d = acp.describeUpdate(u); if (d?.stream) seen.push(d.text); },
+      onPermission: async p => { active++; most = Math.max(most, active); asked.push(p.toolCall.title); await new Promise(r => setTimeout(r, 50)); active--; return p.toolCall.title === 'one' ? 'y' : 'n'; } });
+    await s.agent.prompt('x');
+    s.agent.stop();
+    check('acp: concurrent permission requests are asked one at a time and both answered',
+      most === 1 && asked.join() === 'one,two' && seen.join('') === 'BOTH:y,n', JSON.stringify({ most, asked, seen }));
+  }
+
+  // a cancelled turn cannot wait forever on an agent that ignores session/cancel
+  {
+    const s = await acp.connect({ command: process.execPath, args: [FAKE], cwd: TMP, env: { ...env('hang'), INEED_ACP_STUCK_MS: '300' } });
+    const pending = s.agent.prompt('never answered').then(() => 'resolved', e => e.code ?? e.message);
+    s.agent.cancel();
+    check('acp: a cancel the agent ignores ends the turn as cancelled', (await pending) === 'cancelled');
+    s.agent.stop();
+  }
+
+  // lines that are not JSON are ignored, and the real answers still arrive
+  {
+    const seen2 = [];
+    const s = await acp.connect({ command: process.execPath, args: [FAKE], cwd: TMP, env: env('garbage'), onUpdate: u2 => seen2.push(acp.describeUpdate(u2)), onPermission: async () => 'ok-once' });
+    const res2 = await s.agent.prompt('hi');
+    s.agent.stop();
+    check('acp: junk lines between messages are ignored',
+      res2?.stopReason === 'end_turn' && seen2.filter(d => d?.stream).map(d => d.text).join('').includes('ECHO:hi'));
+  }
+
+  // an agent is told the session's story once, in a few lines, not the whole transcript
+  // (a shell shim stands in for the agent, so this runs where /bin/sh exists)
+  if (process.platform !== 'win32') {
+    fs.rmSync(logFile, { force: true });
+    const long = 'x'.repeat(5000);
+    const story = [
+      { role: 'user', content: 'first ask' },
+      { role: 'assistant', content: 'first answer' },
+      { role: 'user', content: long },
+      { role: 'assistant', content: 'second answer' }
+    ];
+    // acpTurn is the path a session takes, so drive it with the fake agent on PATH
+    // its own path entry, since this block runs before the cli ones build theirs
+    const acpBin = fs.mkdtempSync(path.join(TMP, 'briefbin-'));
+    fs.writeFileSync(path.join(acpBin, 'opencode'), '#!/bin/sh\nexec "' + process.execPath + '" "' + FAKE + '"\n', { mode: 0o755 });
+    const before = process.env.PATH;
+    const beforeLog = process.env.FAKE_ACP_LOG;
+    process.env.PATH = acpBin + path.delimiter + before;
+    process.env.FAKE_ACP_LOG = logFile;
+    try {
+      await acpSession.acpTurn({ model: 'oc:fake-1', text: 'now do the next thing', cwd: TMP, history: story, hooks: {} });
+      await acpSession.acpTurn({ model: 'oc:fake-1', text: 'and one more', cwd: TMP, history: story, hooks: {} });
+    } finally {
+      acpSession.closeAcp();
+      process.env.PATH = before;
+      if (beforeLog === undefined) delete process.env.FAKE_ACP_LOG;
+      else process.env.FAKE_ACP_LOG = beforeLog;
+    }
+    const prompts = fs.readFileSync(logFile, 'utf8').trim().split(String.fromCharCode(10)).map(l => JSON.parse(l)).filter(m => m.method === 'session/prompt').map(m => m.params.prompt[0].text);
+    const brief = acpSession.briefFrom(story);
+    check('acp: the session brief is short and keeps the newest lines',
+      brief.includes('asked: first ask') && brief.includes('answered: second answer') && brief.length < 1300 && !brief.includes(long), brief.slice(0, 200));
+    // what the turn changed is reported, so the user does not have to hunt for it
+    process.env.PATH = acpBin + path.delimiter + before;
+    process.env.FAKE_ACP_LOG = logFile;
+    let wrote = null;
+    try {
+      wrote = await acpSession.acpTurn({ model: 'oc:fake-1', text: 'write it', cwd: TMP, hooks: {}, env: { ...process.env, FAKE_ACP_MODE: 'write' } });
+    } finally {
+      acpSession.closeAcp();
+      process.env.PATH = before;
+      if (beforeLog === undefined) delete process.env.FAKE_ACP_LOG;
+      else process.env.FAKE_ACP_LOG = beforeLog;
+      fs.rmSync(path.join(TMP, 'made-by-agent.txt'), { force: true });
+    }
+    check('acp: the turn reports the files it changed',
+      Array.isArray(wrote?.changed) && wrote.changed.includes('made-by-agent.txt'), JSON.stringify(wrote?.changed));
+
+    check('acp: the first agent prompt carries the brief, follow-ups do not repeat it',
+      prompts.length === 2 && prompts[0].includes('Earlier in this session') && prompts[0].includes('first ask')
+        && prompts[0].includes('now do the next thing') && prompts[1] === 'and one more', JSON.stringify(prompts).slice(0, 400));
+  }
+
+  // auth_required: sign in through authenticate, then the session opens
+  fs.rmSync(logFile, { force: true });
+  let offered = null;
+  const signed = await acp.connect({ command: process.execPath, args: [FAKE], cwd: TMP, env: env('auth'), chooseAuth: async m => { offered = m; return m[0]; } });
+  signed.agent.stop();
+  const authLog = readLog().map(m => m.method).filter(Boolean);
+  check('acp: auth_required leads to authenticate with the advertised id, then session/new works',
+    signed.agent.sessionId === 'sess_fake_1' && offered?.[0]?.id === 'fake-login'
+      && JSON.stringify(authLog) === JSON.stringify(['initialize', 'session/new', 'authenticate', 'session/new'])
+      && readLog().find(m => m.method === 'authenticate').params.methodId === 'fake-login', JSON.stringify(readLog()));
+
+  // nobody to sign in: a clear error that keeps the code and the offered methods
+  let authErr = null;
+  try { await acp.connect({ command: process.execPath, args: [FAKE], cwd: TMP, env: env('auth') }); } catch (e) { authErr = e; }
+  check('acp: no way to sign in gives auth_required with the methods named',
+    authErr?.code === acp.AUTH_REQUIRED && authErr.message.includes('sign in') && authErr.message.includes('Fake login'), String(authErr?.message));
+
+  // a failed handshake must leave no agent process behind
+  let verErr = null;
+  try { await acp.connect({ command: process.execPath, args: [FAKE], cwd: TMP, env: { ...env('v2'), FAKE_ACP_PID: path.join(TMP, 'acp-child.pid') } }); } catch (e) { verErr = e; }
+  check('acp: an agent on another protocol version is refused clearly', /version 2/.test(String(verErr?.message)), String(verErr?.message));
+  const pidFile = path.join(TMP, 'acp-child.pid');
+  const gone = await (async () => {
+    for (let i = 0; i < 50; i++) {
+      const pid = Number(fs.existsSync(pidFile) ? fs.readFileSync(pidFile, 'utf8') : 0);
+      if (pid) { try { process.kill(pid, 0); } catch { return true; } }
+      await new Promise(r => setTimeout(r, 100));
+    }
+    return false;
+  })();
+  check('acp: the agent process is shut down after a refused handshake', gone, 'child still alive');
+
+  // a command that does not exist fails fast with a readable error
+  let spawnErr = null;
+  try { await acp.connect({ command: 'ineed-no-such-agent-xyz', cwd: TMP }); } catch (e) { spawnErr = e; }
+  check('acp: missing agent binary is a readable error, not a hang', /ineed-no-such-agent-xyz|exited|cannot start/.test(String(spawnErr?.message)), String(spawnErr?.message));
+}
+
+// ── ACP through the CLI: list, unknown, missing, and a real task through a fake "opencode" on PATH ──
+{
+  const { code, out } = await run(['acp']);
+  check('cli acp: lists the agents and how to run one', code === 0 && out.includes('antigravity') && out.includes('opencode') && out.includes('ineed acp '), out);
+}
+{
+  const { code, out } = await run(['acp', 'nope']);
+  check('cli acp: unknown agent names the known ones', code === 1 && out.includes('No agent named') && out.includes('antigravity'), out);
+}
+if (process.platform !== 'win32') {
+  const bin = fs.mkdtempSync(path.join(TMP, 'acpbin-'));
+  const empty = fs.mkdtempSync(path.join(TMP, 'acpempty-'));
+  const nodeDir = path.dirname(process.execPath);
+  {
+    const { code, out } = await run(['acp', 'goose', 'hi'], { env: { PATH: empty + path.delimiter + nodeDir, HOME: empty } });
+    check('cli acp: missing agent says how to install and sign in', code === 1 && out.includes('not installed') && out.includes('sign in once'), out);
+  }
+  {
+    // without a terminal it prints the installer instead of running it
+    const { code, out } = await run(['acp', 'qw', 'hi'], { env: { PATH: empty + path.delimiter + nodeDir, HOME: empty } });
+    check('cli acp: a piped run prints the exact installer and never runs it',
+      code === 1 && out.includes('npm install -g @qwen-code/qwen-code') && !out.includes('Install it now?'), out);
+  }
+  fs.writeFileSync(path.join(bin, 'opencode'), '#!/bin/sh\nexec "' + process.execPath + '" "' + path.join(ROOT, 'test', 'fixtures', 'fake-acp.mjs') + '"\n', { mode: 0o755 });
+  const logFile = path.join(TMP, 'acp-cli-log.jsonl');
+  fs.mkdirSync(CFG, { recursive: true });
+  const cfgWith = perm => fs.writeFileSync(path.join(CFG, 'config.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:1/v1', apiKey: SECRET, model: 'm', permEdit: perm, permShell: perm }), { mode: 0o600 });
+  cfgWith('ask');
+  {
+    // macOS puts temp folders under a symlink, and the child reports the resolved one
+    const realTmp = fs.realpathSync(TMP);
+    const { code, out } = await run(['acp', 'opencode', 'do', 'the', 'thing'], { fakePath: bin, env: { FAKE_ACP_LOG: logFile, FAKE_ACP_TOOL_TITLE: path.join(realTmp, 'sub', 'notes.txt') } });
+    check('cli acp: one task streams the reply; piped input refuses the edit instead of allowing it',
+      code === 0 && out.includes('ECHO:do the thing') && out.includes('PERM:no-once')
+        && out.includes('sub/notes.txt') && !out.includes(realTmp) && !out.includes(TMP), out);
+  }
+  cfgWith('allow');
+  {
+    const { code, out } = await run(['acp', 'opencode', 'go'], { fakePath: bin, env: { FAKE_ACP_LOG: logFile } });
+    check('cli acp: permissions set to allow in /config answer allow_always', code === 0 && out.includes('PERM:ok-always'), out);
+  }
+  {
+    fs.writeFileSync(path.join(bin, 'agy'), '#!/bin/sh\nexec "' + process.execPath + '" "' + path.join(ROOT, 'test', 'fixtures', 'fake-acp.mjs') + '"\n', { mode: 0o755 });
+    const { code, out } = await run(['acp', 'antigravity', 'go'], { fakePath: bin, env: { FAKE_ACP_LOG: logFile } });
+    check('cli acp: Antigravity refuses to run without a person at a terminal', code === 1 && out.includes('only runs when you type') && !out.includes('ECHO:'), out);
+  }
+  {
+    fs.rmSync(logFile, { force: true });
+    const { code, out } = await run(['acp', 'opencode', '--model', 'fake-2', 'do', 'it'], { fakePath: bin, env: { FAKE_ACP_LOG: logFile } });
+    const sent = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    const set = sent.find(m => m.method === 'session/set_config_option');
+    const prompt = sent.find(m => m.method === 'session/prompt');
+    check('cli acp: --model switches the agent model and never leaks into the task',
+      code === 0 && set?.params?.configId === 'model' && set.params.value === 'fake-2'
+        && prompt?.params?.prompt?.[0]?.text === 'do it', JSON.stringify({ set, prompt }));
+  }
+  {
+    // /model shows what every signed-in agent offers, next to the provider's list
+    const { server, port } = await mock('default');
+    fs.writeFileSync(path.join(CFG, 'config.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:' + port + '/v1', apiKey: SECRET, model: 'mock-mini', permEdit: 'allow', permShell: 'allow' }), { mode: 0o600 });
+    const { out } = await run([], { fakePath: bin, input: '/model\n\n/exit\n' });
+    server.close();
+    check('session: /model lists the agent models beside the provider ones',
+      /agents: .*\boc\b/.test(out) && out.includes('oc:fake-1'), out.slice(-700));
+  }
+  {
+    // the chosen agent dies mid-turn: the next installed agent finishes the task
+    const broken = fs.mkdtempSync(path.join(TMP, 'brokenbin-'));
+    const shim = (name, mode) => fs.writeFileSync(path.join(broken, name),
+      '#!/bin/sh\nFAKE_ACP_MODE=' + mode + ' exec "' + process.execPath + '" "' + path.join(ROOT, 'test', 'fixtures', 'fake-acp.mjs') + '"\n', { mode: 0o755 });
+    shim('opencode', 'die');
+    shim('goose', '');
+    const { code, out } = await run(['acp', 'oc', 'finish this'], { fakePath: broken });
+    check('cli acp: a broken agent hands the same task to the next one',
+      code === 0 && out.includes('could not finish') && out.includes('ECHO:finish this'), out.slice(-400));
+  }
+  {
+    // an agent Google would only allow with a person at the keyboard is never a fallback
+    const only = fs.mkdtempSync(path.join(TMP, 'onlybin-'));
+    for (const name of ['agy', 'goose']) {
+      fs.writeFileSync(path.join(only, name), '#!/bin/sh\nexec "' + process.execPath + '" "' + path.join(ROOT, 'test', 'fixtures', 'fake-acp.mjs') + '"\n', { mode: 0o755 });
+    }
+    const acpSession = await import(pathToFileURL(path.join(ROOT, 'src', 'acpsession.js')).href);
+    const beforePath = process.env.PATH;
+    process.env.PATH = only + path.delimiter + beforePath;
+    try {
+      const chain = await acpSession.fallbackChain('oc:fake-1', { cwd: TMP, fresh: true });
+      check('acp: the fallback list skips an agent that needs a person driving',
+        !chain.some(id => id.startsWith('agy:')) && chain.some(id => id.startsWith('gs:')), JSON.stringify(chain));
+    } finally {
+      process.env.PATH = beforePath;
+      acpSession.closeAcp();
+    }
+  }
+
+  {
+    // a saved agent model runs the turn inside that agent, not through the provider
+    fs.rmSync(logFile, { force: true });
+    const { server, port } = await mock('default');
+    fs.writeFileSync(path.join(CFG, 'config.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:' + port + '/v1', apiKey: SECRET, model: 'oc:fake-1', permEdit: 'allow', permShell: 'allow' }), { mode: 0o600 });
+    const { code, out } = await run([], { fakePath: bin, env: { FAKE_ACP_LOG: logFile }, input: 'hello from acp\n/exit\n' });
+    server.close();
+    const sent = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split(String.fromCharCode(10)).map(l => JSON.parse(l)) : [];
+    check('session: a model of an agent runs the turn there, not through the provider',
+      code === 0 && out.includes('ECHO:hello from acp') && !out.includes('FROM-PROVIDER')
+        && sent.some(m => m.method === 'session/prompt' && m.params.prompt[0].text === 'hello from acp'), out.slice(-600));
+  }
+  {
+    // the agent dropped a model the session still remembers: say so and point at /model
+    fs.writeFileSync(path.join(CFG, 'config.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:1/v1', apiKey: SECRET, model: 'oc:fake-1', permEdit: 'allow', permShell: 'allow' }), { mode: 0o600 });
+    const { out } = await run([], { fakePath: bin, env: { FAKE_ACP_MODELS: 'fake-2' }, input: 'go\n/exit\n' });
+    check('session: a model the agent no longer offers is reported with the way out',
+      out.includes('does not offer') && out.includes('/model'), out.slice(-400));
+  }
+  {
+    const { code, out } = await run(['acp', 'opencode'], { fakePath: bin, env: { FAKE_ACP_LOG: logFile } });
+    check('cli acp: chat without a terminal asks for a task instead of hanging', code === 1 && out.includes('ineed acp opencode'), out);
+  }
+  fs.rmSync(path.join(CFG, 'config.json'), { force: true });
+}
+// Windows can still hold a folder for a moment after a child exits
+fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

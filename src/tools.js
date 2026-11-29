@@ -250,7 +250,14 @@ export function runTool(name, input, cwd) {
       const asRegex = /^\/(.*)\/([a-z]*)$/.exec(pattern);
       let test;
       if (asRegex) {
-        try { const re = new RegExp(asRegex[1], asRegex[2].replace(/g/g, '') + 'i'); test = line => re.test(line); }
+        try {
+          // one flag at a time: /re/i used to become "ii" and throw, which made
+          // every case-insensitive pattern fall back to a literal search
+          const flags = new Set(asRegex[2].replace(/g/g, '').split(''));
+          flags.add('i');
+          const re = new RegExp(asRegex[1], [...flags].join(''));
+          test = line => re.test(line);
+        }
         catch { test = line => line.includes(pattern); }
       } else {
         test = line => line.includes(pattern);
@@ -279,7 +286,10 @@ export function runTool(name, input, cwd) {
     }
     if (name === 'write_file') {
       if (isSecret(abs)) return { output: 'Refused: that path looks like a secret file, and secrets never enter or leave the model context.' };
-      const content = String(input.content ?? '');
+      if (typeof input.content !== 'string') {
+        return { output: 'Error: write_file needs a "content" string. Nothing was written.' };
+      }
+      const content = input.content;
       const existed = fs.existsSync(abs);
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       fs.writeFileSync(abs, content);
@@ -295,7 +305,8 @@ export function runTool(name, input, cwd) {
       const count = src.split(search).length - 1;
       if (count === 0) return { output: 'Error: search string not found in file.' };
       if (count > 1) return { output: `Error: search string matches ${count} times, give a longer unique string.` };
-      fs.writeFileSync(abs, src.replace(search, replace));
+      // split/join, not String.replace: $& and $` in the replacement must stay text
+      fs.writeFileSync(abs, src.split(search).join(replace));
       return { output: `Edited ${path.relative(cwd, abs)}.` };
     }
     if (name === 'delete_file') {
