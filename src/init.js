@@ -151,13 +151,23 @@ export function merge(existing, fresh) {
   );
   const b = existing.indexOf(BEGIN);
   const e = existing.indexOf(END);
-  if (b !== -1 && e !== -1) {
-    return put(existing.slice(b + BEGIN.length, e).replace(/^\n+|\n+$/g, ''));
+  if (b !== -1 && e > b) {
+    // the generated report is rebuilt, but everything the user wrote above the
+    // marker and everything appended after it is theirs and stays untouched
+    const before = existing.slice(0, b);
+    const after = existing.slice(e + END.length);
+    const notes = existing.slice(b + BEGIN.length, e).replace(/^\n+|\n+$/g, '');
+    // the old generated report is rebuilt, but a header the user wrote above it
+    // is theirs: the generated one always starts with '# AGENTS.md'
+    const userTop = before.replace(/^\s*# AGENTS\.md[\s\S]*$/m, '').trim();
+    const keptTop = /^\s*# AGENTS\.md/.test(before) ? '' : (userTop ? userTop + '\n\n' : '');
+    return (keptTop + put(notes) + after).replace(/\n{3,}/g, '\n\n');
   }
   if (b !== -1) {
     // the end marker was edited away: everything after BEGIN is user notes,
     // so wrap it in fresh markers instead of appending a duplicate report
-    return put(existing.slice(b + BEGIN.length).replace(/^\n+|\n+$/g, ''));
+    const before = existing.slice(0, b);
+    return before + put(existing.slice(b + BEGIN.length).replace(/^\n+|\n+$/g, ''));
   }
   return existing.trimEnd() + '\n\n' + fresh.trimStart();
 }

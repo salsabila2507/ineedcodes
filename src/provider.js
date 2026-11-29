@@ -127,7 +127,12 @@ export async function fetchModels(cfg, signal) {
   if (cfg.apiKey) headers.authorization = `Bearer ${cfg.apiKey}`;
   const res = await request(`${cfg.baseUrl}/models`, { headers }, signal);
   if (!res.ok) throw new Error(`HTTP ${res.status} on GET /models${httpHint(res.status)}`);
-  const data = JSON.parse(await readBody(res, signal));
+  const body = await readBody(res, signal);
+  let data;
+  try { data = JSON.parse(body); } catch {
+    // a proxy, a captive portal or a wrong baseUrl answers 200 with a web page
+    throw new Error('GET /models did not answer JSON. Check the base URL: ' + String(body).trim().slice(0, 80));
+  }
   const ids = [...new Set((data.data ?? []).map(m => m.id).filter(Boolean))];
   const alias = String(cfg.modelAlias ?? '').trim();
   if (!alias) {
@@ -257,6 +262,18 @@ export async function chat(cfg, messages, tools, signal, onDelta, onNote, opts =
       }
       return parseMessage(await readCompletion(retry, signal));
     }
+    // some models (o-series, gpt-5 style) refuse temperature: it is only a nicety
+    if (body.temperature !== undefined && (res.status === 400 || res.status === 422)
+      && /temperature|unsupported parameter|unknown parameter|not supported/i.test(text)) {
+      delete body.temperature;
+      const retry = await request(`${cfg.baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body) }, signal);
+      if (!retry.ok) {
+        const t = (await readBody(retry, signal)).slice(0, 200);
+        throw new Error(`HTTP ${retry.status}: ${t}${httpHint(retry.status, t)}${modelHint(retry.status, t)}`);
+      }
+      if (body.stream) return readStream(retry, onDelta, signal);
+      return parseMessage(await readCompletion(retry, signal));
+    }
     // provider does not know reasoning_effort: retry once without it
     if (body.reasoning_effort && (res.status === 400 || res.status === 422)) {
       delete body.reasoning_effort;
@@ -291,7 +308,9 @@ const STREAM_STALL_MS = 90_000;
 
 function mergeToolDeltas(calls, deltas = []) {
   for (const [pos, delta] of (deltas ?? []).entries()) {
-    const index = delta.index ?? pos;
+    // a fragment with no index continues the call already open, never call 0
+    const index = Number.isSafeInteger(delta.index) ? delta.index
+      : (pos === 0 && !delta.id && !delta.function?.name && calls.size ? [...calls.keys()].pop() : pos);
     if (!Number.isSafeInteger(index) || index < 0) throw new Error('Invalid tool call index');
     const call = calls.get(index) ?? { id: 'call_' + index, type: 'function', function: { name: '', arguments: '' } };
     if (delta.id) call.id = delta.id;
@@ -315,14 +334,21 @@ async function readStream(res, onDelta, signal) {
   const toolCalls = new Map();
   let usage = null;
   let role = 'assistant';
+  let streamError = null;
+  let truncated = false;
   let stalled = false;
   let stall = null;
+  // a gateway that sends keepalive deltas forever would never hit the stall timer,
+  // so the whole stream gets a ceiling too
+  const deadline = Date.now() + (Number(process.env.INEED_STREAM_DEADLINE_MS) || 10 * 60_000);
   const armStall = () => {
     clearTimeout(stall);
+    const left = deadline - Date.now();
+    if (left <= 0) { stalled = true; cancel(); return; }
     stall = setTimeout(() => {
       stalled = true;
       cancel();   // pending read() resolves done
-    }, STREAM_STALL_MS);
+    }, Math.min(STREAM_STALL_MS, left));
   };
   armStall();
   try {
@@ -335,7 +361,17 @@ async function readStream(res, onDelta, signal) {
       if (payload === '[DONE]') return;
       let ev;
       try { ev = JSON.parse(payload); } catch { return; }
+      // providers report mid-generation failures inside the stream: reading that
+      // as "the stream ended" returned a half answer as if it were complete
+      if (ev?.error) {
+        const why = typeof ev.error === 'string' ? ev.error : (ev.error.message ?? JSON.stringify(ev.error));
+        streamError = new Error('the provider stopped mid-answer: ' + String(why).slice(0, 200));
+        cancel();
+        return;
+      }
       if (ev.usage) usage = ev.usage;
+      const finished = ev.choices?.[0]?.finish_reason;
+      if (finished === 'length' || finished === 'max_tokens') truncated = true;
       const d = ev.choices?.[0]?.delta;
       if (!d) return;
       if (d.role) role = d.role;
@@ -373,6 +409,7 @@ async function readStream(res, onDelta, signal) {
   // a stalled stream can end mid tool-call: the partial JSON must never be
   // returned as if it were a complete message. "(timed out)" puts it in the
   // retryable class the session's recovery prompt already understands
+  if (streamError) throw streamError;
   if (stalled) throw new Error('stream stalled: no data for 90s (timed out)');
   // Some providers ignore stream:true and answer with one plain JSON body. The
   // stream reader then sees no data: lines and would report an empty answer,
@@ -385,6 +422,9 @@ async function readStream(res, onDelta, signal) {
     }
   }
   const msg = { role, content, ...(toolCalls.size ? { tool_calls: orderedCalls(toolCalls) } : {}) };
+  // the answer is real but cut off by the output limit: the loop must not treat
+  // a truncated sentence as the finished work
+  if (truncated) msg._truncated = true;
   if (usage) msg._usage = { input: usage.prompt_tokens ?? 0, output: usage.completion_tokens ?? 0 };
   // a stream that produced neither text nor a tool call is not a usable answer
   if (!content && !toolCalls.size) {

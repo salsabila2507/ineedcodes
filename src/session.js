@@ -256,7 +256,9 @@ function wrapPlain(t, width) {
     let line = '';
     let used = 0;
     for (const ch of raw) {
-      const w = cpWidth(ch) || 0;
+      // cpWidth takes a code point, not a string: passing a string counted every
+      // glyph as one column, so a line of CJK overflowed the composer
+      const w = cpWidth(ch.codePointAt(0)) || 0;
       if (used + w > width && line) { out.push(line); line = ''; used = 0; }
       line += ch;
       used += w;
@@ -1607,7 +1609,10 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         const res = await runObjective(state, objective, b.dir, [], { ...hooksForRun(), skipMemory: true });
         say((res.aborted ? yellow('  ■ Stopped') : green('  ⚡ Boost task done')) + dim(` in ${b.branch}`));
         const c = boost.commitBoost(b.dir, 'boost: ' + objective.slice(0, 80));
-        if (c && c.empty) say(T.muted('  nothing changed, no commit made'));
+        if (c && c.empty && c.ignored?.length) {
+          say(yellow('  only ignored files changed: ' + c.ignored.slice(0, 5).join(', '))
+            + T.muted('  keeping the worktree at ' + b.dir));
+        } else if (c && c.empty) say(T.muted('  nothing changed, no commit made'));
         if (!c.ok) {
           say(red('  boost commit failed: ' + (c.error || 'unknown')));
           say(dim('Worktree kept: ' + b.dir + ' (' + b.branch + '). Commit there by hand, or /boost cancel removes it.'));
@@ -1632,7 +1637,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
             say(dim('Worktree kept: ' + b.dir + ' (' + b.branch + '). /boost cancel removes it.'));
           }
         } else {
-          say(dim('No file changes came out of the boost run.'));
+          say(dim('No committed file changes came out of the boost run; its worktree is kept.'));
           boost.cleanupBoost(process.cwd(), b.dir, b.branch);
           lastBoost = null;
         }

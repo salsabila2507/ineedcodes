@@ -20,15 +20,23 @@ export function saveSession(data) {
   fs.mkdirSync(DIR, { recursive: true });
   const known = validId(data.id);
   let id = known ? data.id : newSessionId();
-  if (!known) {
-    // two sessions started in the same minute must not overwrite each other:
-    // the later one gets a -2, -3, ... suffix
-    const base = id;
-    for (let n = 2; fs.existsSync(path.join(DIR, id + '.json')) && n < 100; n++) {
-      id = `${base}-${n}`;
+  const body = JSON.stringify({ ...data, id, time: Date.now() }, null, 2);
+  if (known) {
+    fs.writeFileSync(path.join(DIR, id + '.json'), body, { mode: 0o600 });
+    return id;
+  }
+  // existsSync then write is a race: two sessions saving in the same instant picked
+  // the same id and one history overwrote the other. wx fails on an existing file
+  const base = id;
+  for (let n = 1; n < 100; n++) {
+    const candidate = n === 1 ? base : `${base}-${n}`;
+    try {
+      fs.writeFileSync(path.join(DIR, candidate + '.json'), JSON.stringify({ ...data, id: candidate, time: Date.now() }, null, 2), { flag: 'wx', mode: 0o600 });
+      return candidate;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
     }
   }
-  fs.writeFileSync(path.join(DIR, id + '.json'), JSON.stringify({ ...data, id, time: Date.now() }, null, 2), { mode: 0o600 });
   return id;
 }
 

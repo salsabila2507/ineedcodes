@@ -19,7 +19,21 @@ function stripHtml(html) {
     .trim();
 }
 
-export async function fetchUrl(rawUrl, signal) {
+// A URL the model picked must not reach this machine's own services: loopback,
+// link-local (the cloud metadata endpoint) and private ranges are refused unless
+// the person explicitly allows local fetches.
+const PRIVATE = [
+  /^127\./, /^10\./, /^192\.168\./, /^169\.254\./, /^0\./,
+  /^172\.(1[6-9]|2\d|3[01])\./, /^::1$/, /^fc[0-9a-f]{2}:/i, /^fe80:/i, /^\[?::1\]?$/
+];
+export function isPrivateHost(hostname) {
+  const host = String(hostname ?? '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
+  return PRIVATE.some(re => re.test(host));
+}
+
+export async function fetchUrl(rawUrl, signal, opts = {}) {
   let url;
   try {
     url = new URL(String(rawUrl));
@@ -29,6 +43,10 @@ export async function fetchUrl(rawUrl, signal) {
   if (!['http:', 'https:'].includes(url.protocol)) {
     return { output: 'Error: only http and https URLs are supported.' };
   }
+  // a redirect can land here too, so the final URL is checked as well (below)
+  if (isPrivateHost(url.hostname) && !opts.allowLocal) {
+    return { output: 'Refused: that address is on this machine or a private network. Ask the person to fetch it themselves, or set "netLocal": true in config if they want local fetches allowed.' };
+  }
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 45_000);
@@ -36,11 +54,23 @@ export async function fetchUrl(rawUrl, signal) {
     const relay = () => ctrl.abort();
     signal?.addEventListener('abort', relay, { once: true });
     try {
-      const res = await fetch(url, {
-        signal: ctrl.signal,
-        headers: { 'user-agent': 'ineed/1.4 (+https://ineed.codes)', accept: 'text/html,text/plain,application/json;q=0.9,*/*;q=0.1' },
-        redirect: 'follow'
-      });
+      // redirects are followed by hand: a public URL that redirects to 127.0.0.1
+      // or to the cloud metadata endpoint would otherwise slip past the check
+      let res = null;
+      let hop = url;
+      for (let i = 0; i < 5; i++) {
+        res = await fetch(hop, {
+          signal: ctrl.signal,
+          headers: { 'user-agent': 'ineed/1.4 (+https://ineed.codes)', accept: 'text/html,text/plain,application/json;q=0.9,*/*;q=0.1' },
+          redirect: 'manual'
+        });
+        if (res.status < 300 || res.status >= 400) break;
+        const next = res.headers.get('location');
+        if (!next) break;
+        hop = new URL(next, hop);
+        if (!['http:', 'https:'].includes(hop.protocol)) return { output: 'Error: that redirect leaves http and https.' };
+        if (isPrivateHost(hop.hostname) && !opts.allowLocal) return { output: 'Refused: that URL redirects to a private address.' };
+      }
     // stream the body with a hard cap: res.text() would load unlimited bytes first
     const reader = res.body?.getReader();
     let raw = '';

@@ -340,8 +340,9 @@ export function runTool(name, input, cwd) {
       if (!safeProjectPath(dest, cwd)) return { output: 'Refused: destination is linked or outside the working directory.' };
       if (isSecret(abs) || isSecret(dest)) return { output: 'Refused: secret files stay where they are, so keys never end up in readable files.' };
       if (isGitInternal(dest)) return { output: 'Refused: writing into .git/ is blocked (hooks are executable).' };
+      const replaced = fs.existsSync(dest);
       fs.renameSync(abs, dest);
-      return { output: `Moved ${path.relative(cwd, abs)} -> ${path.relative(cwd, dest)}.` };
+      return { output: `Moved ${path.relative(cwd, abs)} -> ${path.relative(cwd, dest)}.` + (replaced ? ' (replaced the file that was there)' : '') };
     }
     return { output: `Unknown tool: ${name}` };
   } catch (err) {

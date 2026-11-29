@@ -44,7 +44,14 @@ export function commitBoost(dir, message) {
   if (!add.ok) return { ok: false, error: add.out };
   // no empty commit: if the task changed nothing, there is nothing to reconcile
   const pending = git(['diff', '--cached', '--name-only'], dir);
-  if (!pending.out) return { ok: true, empty: true };
+  if (!pending.out) {
+    // a build that writes into dist/ or another ignored folder produces files git
+    // will not stage: reporting "nothing changed" and deleting the worktree lost
+    // that work silently, so the caller is told what is really there
+    const ignored = git(['status', '--ignored', '--porcelain'], dir).out
+      .split('\n').filter(l => l.startsWith('!!')).map(l => l.slice(3).trim()).filter(Boolean);
+    return { ok: true, empty: true, ...(ignored.length ? { ignored } : {}) };
+  }
   const r = git(['commit', '-m', message], dir);
   return { ok: r.ok, error: r.out };
 }

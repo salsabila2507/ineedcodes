@@ -108,12 +108,21 @@ export function runProcTool(name, input, cwd = process.cwd()) {
     if (isDestructive(command)) {
       return { output: 'Refused: that command is destructive. Run it yourself in a terminal if you are sure.' };
     }
+    if (!fs.existsSync(cwd)) return { output: 'Error: that folder does not exist: ' + cwd };
+    // a plain first word is checkable now, so a typo is an error instead of a
+    // process that dies a moment after it was called started
+    const first = command.trim().split(/\s+/)[0];
+    if (first && !/[$`|&;<>()*?[\]{}]/.test(first)) {
+      const probe = spawnSync(process.platform === 'win32' ? 'where' : 'which', [first], { encoding: 'utf8' });
+      if (probe.status !== 0) return { output: `Error: "${first}" is not installed here (command not found).` };
+    }
     if (registry.has(n) && !finished(registry.get(n))) {
       return { output: `Error: "${n}" is already running (pid ${registry.get(n).child.pid}). Stop it first.` };
     }
     fs.mkdirSync(LOG_DIR, { recursive: true });
     const logPath = path.join(LOG_DIR, n + '.log');
-    const out = fs.openSync(logPath, 'a');
+    // each start gets a clean log: mixing runs made process_output show the old one
+    const out = fs.openSync(logPath, 'w');
     let child;
     try {
       // run in the project the agent is working in, not the home directory.
@@ -135,6 +144,14 @@ export function runProcTool(name, input, cwd = process.cwd()) {
     registry.set(n, entry);
     child.on('error', () => { entry.exited = true; });
     child.on('exit', () => { entry.exited = true; if (process.platform !== 'win32') groupGone(entry); });
+    // a command that cannot run at all must not be reported as "Started (pid …)":
+    // both failures a person hits are checkable before spawning
+    let tail = '';
+    try { tail = fs.readFileSync(logPath, 'utf8').trim().split('\n').slice(-2).join(' | '); } catch {}
+    if (tail && /not found|No such file|is not recognized|cannot find/i.test(tail)) {
+      registry.delete(n);
+      return { output: `Error: "${n}" did not start: ${tail.slice(0, 200)}` };
+    }
     return { output: `Started "${n}" (pid ${child.pid}). log: ${logPath}` };
   }
 

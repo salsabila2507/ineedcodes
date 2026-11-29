@@ -94,6 +94,8 @@ export function normalize(c) {
     // mouse capture is useful for scrolling and blocks text selection in most
     // terminals, so it can be turned off when someone wants to copy by hand
     mouse: c.mouse !== false,
+    // fetching a loopback or private address is refused unless this is set
+    netLocal: c.netLocal === true,
     theme: ['light', 'mono', 'nord', 'dracula', 'synthwave'].includes(c.theme) ? c.theme : 'dark',
     humanize: c.humanize !== false,
     stream: c.stream === true,
@@ -132,6 +134,8 @@ function applyEnv(cfg, field, value) {
   cfg[field] = value;
 }
 
+let brokenKept = false;   // the corrupt-config backup happens once per process
+
 export function loadConfig() {
   let raw = null;
   let text = null;
@@ -140,7 +144,18 @@ export function loadConfig() {
     try { raw = JSON.parse(text); } catch {
       // the file is there but unreadable: keep a copy, so the providers and keys it
       // held are never lost when setup writes a fresh config over it
-      try { fs.copyFileSync(CONFIG_FILE, CONFIG_FILE + '.broken-' + Date.now()); } catch {}
+      // one backup per process, and never more than three on disk: loadConfig runs
+      // more than once per start, and each copy holds the API key
+      if (!brokenKept) {
+        brokenKept = true;
+        try {
+          const kept = fs.readdirSync(path.dirname(CONFIG_FILE)).filter(f => f.includes('.broken-')).sort();
+          for (const old of kept.slice(0, Math.max(0, kept.length - 2))) {
+            try { fs.unlinkSync(path.join(path.dirname(CONFIG_FILE), old)); } catch {}
+          }
+          fs.copyFileSync(CONFIG_FILE, CONFIG_FILE + '.broken-' + Date.now());
+        } catch {}
+      }
       try {
         process.emitWarning('ineed: ' + CONFIG_FILE + ' could not be read; a copy was kept beside it as .broken-<time>');
       } catch {}
@@ -170,8 +185,15 @@ export function saveConfig(c) {
   // write then rename: a crash mid-save must never leave a truncated file, which
   // the next start would read as "no config" and then overwrite with an empty one
   const tmp = CONFIG_FILE + '.tmp-' + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify(normalize(onDisk), null, 2) + '\n', { mode: 0o600 });
-  fs.renameSync(tmp, CONFIG_FILE);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(normalize(onDisk), null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, CONFIG_FILE);
+  } catch (err) {
+    // a rename that fails (EPERM on Windows, a directory in the way) must not leave
+    // its temporary copy behind, complete with the API key
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
   try { fs.chmodSync(CONFIG_FILE, 0o600); } catch {}
   if (process.platform === 'win32') {
     // NTFS has no POSIX mode bits, so 0600 is a no-op there. Match the Linux

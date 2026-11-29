@@ -300,7 +300,18 @@ async function attempt({ model, text, cwd, hooks, signal, history, env }) {
     return reject?.optionId ?? null;
   };
   const before = snapshot(cwd);
-  const client = await open(agent, cwd, modelId, { onUpdate, onPermission, env });
+  // the user can interrupt while the agent is still starting up: the listener is
+  // registered first, so that Ctrl+C during the handshake is not dropped
+  let opening = null;
+  const stopOpening = () => { try { opening?.stop(); } catch {} };
+  signal?.addEventListener('abort', stopOpening, { once: true });
+  const client = await open(agent, cwd, modelId, { onUpdate, onPermission, env })
+    .finally(() => signal?.removeEventListener('abort', stopOpening));
+  opening = client;
+  if (signal?.aborted) {
+    try { client.cancel(); } catch {}
+    return { answer: answer.trim(), changed: [], ran: [], usage: null, aborted: true, stopReason: 'stopped' };
+  }
   // the agent keeps its own conversation from here, so it is told the session's
   // story once, in a few lines, instead of being handed the whole transcript
   const brief = briefed.has(client) ? '' : briefFrom(history);
@@ -315,6 +326,7 @@ async function attempt({ model, text, cwd, hooks, signal, history, env }) {
     const res = await client.prompt(payload);
     return { answer: answer.trim(), changed: diffSnapshots(before, snapshot(cwd)), ran: [], usage: null, stopReason: res?.stopReason ?? 'end_turn', touched };
   } catch (err) {
+    if (err && typeof err === 'object' && touched) err.touched = true;
     if (signal?.aborted || err?.code === 'cancelled') {
       return { answer: answer.trim(), changed: diffSnapshots(before, snapshot(cwd)), ran: [], usage: null, aborted: true, stopReason: 'stopped' };
     }
@@ -348,6 +360,9 @@ export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, si
     } catch (err) {
       last = err;
       if (signal?.aborted || !triesAnother(err) || !fallback) throw err;
+      // the turn threw after it already ran a tool or edited a file: repeating it
+      // on another agent would edit the same file twice
+      if (err?.touched) throw err;
       if (!queue.length) {
         const chain = await fallbackChain(model, { cwd }).catch(() => [model]);
         queue = chain.filter(c => !tried.includes(c));

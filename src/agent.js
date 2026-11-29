@@ -314,7 +314,12 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
         throw err;
       }
       if (msg._usage) { usage.input += msg._usage.input; usage.output += msg._usage.output; hooks.onUsage?.({ ...usage }); }
-      const { _usage, ...cleanMsg } = msg;
+      // a reply cut off by the output limit is not the finished answer: say so,
+      // and ask the model to carry on from where it stopped
+      if (msg._truncated) {
+        hooks.onNote?.('the reply hit the output limit, so the answer may be incomplete; ask to continue if it stopped mid-way');
+      }
+      const { _usage, _truncated, ...cleanMsg } = msg;
       messages.push(cleanMsg);
       if (budget) {
         const spentTokens = usage.input + usage.output;
@@ -443,7 +448,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
             if (verdict === 'always') hooks.approved?.add('net');
             if (!verdict) result = { output: 'Denied: the user did not approve network access.' };
           }
-          if (!result) result = await fetchUrl(input.url, ctrl.signal);
+          if (!result) result = await fetchUrl(input.url, ctrl.signal, { allowLocal: cfg.netLocal === true });
         } else if (call.function?.name === 'web_search') {
           if (cfg.permNet === 'ask' && !hooks.approved?.has('net') && canAsk) {
             const verdict = await hooks.onApprove('net', 'web_search', input);

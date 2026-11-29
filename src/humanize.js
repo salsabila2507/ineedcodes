@@ -146,6 +146,22 @@ async function humanizeWithModel(cfg, text, kind, signal) {
   return out || text;
 }
 
+// the facts a rewrite must not lose: numbers, urls, emails, paths and
+// names that look like identifiers (CamelCase, snake_case, ALLCAPS, a-b)
+export function factsOf(text) {
+  const found = String(text).match(/https?:\/\/\S+|\S+@\S+\.\S+|[A-Za-z]:\\[^\s]+|\/[\w.-]+\/[\w./-]*|\b\d+(?:[.:]\d+)*\b|\b[A-Za-z]+_[A-Za-z0-9_]+\b|\b[A-Z]{2,}\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[A-Za-z0-9]+-[A-Za-z0-9-]+\b/g) ?? [];
+  return [...new Set(found.map(f => f.replace(/[.,;:)\]'"'"]+$/, '')))];
+}
+
+export function keepsFacts(before, after) {
+  const facts = factsOf(before);
+  if (!facts.length) return true;
+  const flat = String(after);
+  const missing = facts.filter(f => !flat.includes(f));
+  // a handful of formatting-only differences are tolerable; losing a chunk is not
+  return missing.length <= Math.max(1, Math.floor(facts.length * 0.1));
+}
+
 export async function humanizeFile(cfg, absPath, signal, hooks = {}) {
   if (!isHumanizableFile(absPath)) return { changed: false, reason: 'not a prose file' };
   const safe = () => !signal?.aborted && (!hooks.root || safeProjectPath(absPath, hooks.root));
@@ -178,8 +194,15 @@ export async function humanizeFile(cfg, absPath, signal, hooks = {}) {
         else hooks.onNote?.('humanizer model pass skipped: reply looked wrong');
       } else {
         const rewritten = await humanizeWithModel(cfg, next, kind, signal);
-        if (rewritten.length >= Math.max(20, next.length * 0.4)) next = rewritten;
-        else hooks.onNote?.('humanizer model pass skipped: reply looked wrong');
+        if (rewritten.length < Math.max(20, next.length * 0.4)) {
+          hooks.onNote?.('humanizer model pass skipped: reply looked wrong');
+        } else if (!keepsFacts(next, rewritten)) {
+          // the pass must not lose the things a reader cannot recreate: numbers,
+          // addresses, identifiers. A prettier sentence is not worth a lost port.
+          hooks.onNote?.('humanizer model pass skipped: some details would have been lost');
+        } else {
+          next = rewritten;
+        }
       }
       // final sanitization: the model pass may reintroduce cliches or em dashes
       if (!isHtml) next = rulesOutsideCode(next).text;

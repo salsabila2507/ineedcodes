@@ -944,8 +944,12 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   await new Promise(r => wsrv.listen(0, '127.0.0.1', r));
   const webPort = wsrv.address().port;
   process.env.FAKE_WEB_PORT = String(webPort);
-  const { code, out } = await oneShot('webfetch', 'fetch the page');
-  check('web: fetch_url reads a page', code === 0 && out.includes('WEBFETCH-VERIFIED'), out.slice(-300));
+  // the page is on loopback, which is refused unless the person allows local fetches
+  const { code, out } = await oneShot('webfetch', 'fetch the page', { netLocal: true });
+  check('web: fetch_url reads a page when local fetches are allowed', code === 0 && out.includes('WEBFETCH-VERIFIED'), out.slice(-300));
+  const { out: refused } = await oneShot('webfetch', 'fetch the page');
+  check('web: a loopback or metadata address is refused by default',
+    /Refused: that address is on this machine/i.test(refused) && !refused.includes('WEBFETCH-VERIFIED'), refused.slice(-260));
   const { code: c2, out: o2 } = await oneShot('websearch', 'search for test');
   check('web: search without provider reports honestly', c2 === 0 && o2.includes('WEBSEARCH-HONEST'), o2.slice(-300));
   wsrv.close();
@@ -1202,6 +1206,73 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   check('models: the setup wizard shows only matching models and says why',
     w.code === 0 && w.out.includes('names ending with mini'), w.out.slice(-700));
   server.close();
+}
+
+// ── regressions found by the second review pass ──
+{
+  const { merge } = await import('../src/init.js');
+  const before = '# AGENTS.md\n\nReport v1\n\n<!-- ineed:init begin -->\nAdd project-specific rules below.\n<!-- ineed:init end -->\n';
+  const user = before + '\n## House rules\n- never touch migrations\n';
+  const merged = merge(user, '# AGENTS.md\n\nReport v2\n\n<!-- ineed:init begin -->\nAdd project-specific rules below.\n<!-- ineed:init end -->\n');
+  check('init: /init keeps the rules a person appended, and rebuilds only the report',
+    merged.includes('never touch migrations') && merged.includes('Report v2') && !merged.includes('Report v1'));
+  const headed = merge('# My own title\n\nnotes\n\n' + user, '# AGENTS.md\n\nReport v3\n');
+  check('init: /init keeps a heading the person wrote above the report',
+    headed.includes('My own title') && headed.includes('Report v3') && (headed.match(/## Project|Report v3/g) || []).length === 1);
+}
+
+{
+  const { keepsFacts, factsOf } = await import('../src/humanize.js');
+  const doc = 'Listen on port 8080, send X-Api-Token, docs at https://example.com/api in v2.4.';
+  check('humanize: a rewrite that keeps the facts is accepted',
+    keepsFacts(doc, 'Our service listens on port 8080 and wants X-Api-Token; the docs live at https://example.com/api, version 2.4.'));
+  check('humanize: a rewrite that drops them is refused',
+    !keepsFacts(doc, 'Our service is friendly and easy to use for everyone.'), JSON.stringify(factsOf(doc)));
+}
+
+{
+  // an error inside the stream is not the end of a successful answer
+  const { chat } = await import('../src/provider.js');
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"half an answer "}}]}\n\n');
+    res.end('data: {"error":{"message":"upstream generation failed"}}\n\n');
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  let err = null;
+  let answer = null;
+  try {
+    answer = await chat({ baseUrl: 'http://127.0.0.1:' + srv.address().port + '/v1', apiKey: 'k', model: 'm', stream: true }, [{ role: 'user', content: 'hi' }], [], null, null, null);
+  } catch (e) { err = e; }
+  srv.close();
+  check('provider: an error event mid-stream fails the turn instead of returning half of it',
+    !answer && /stopped mid-answer/.test(String(err?.message)), JSON.stringify({ err: err?.message, answer }));
+}
+
+{
+  // a private address is not reachable through fetch_url by default
+  const { fetchUrl, isPrivateHost } = await import('../src/web.js');
+  const meta = await fetchUrl('http://169.254.169.254/latest/meta-data/');
+  const loop = await fetchUrl('http://127.0.0.1:1/');
+  check('web: loopback and metadata addresses are refused by default',
+    /Refused: that address is on this machine/.test(meta.output) && /Refused/.test(loop.output)
+      && isPrivateHost('10.1.2.3') && !isPrivateHost('example.com'), meta.output.slice(0, 80));
+}
+
+{
+  // two sessions saved in the same instant get different ids
+  const { saveSession } = await import('../src/sessions.js');
+  const ids = new Set();
+  for (let i = 0; i < 5; i++) ids.add(saveSession({ cwd: TMP, model: 'm', history: [{ role: 'user', content: 'turn ' + i }] }));
+  check('sessions: five saves in a row never share an id', ids.size === 5, [...ids].join(','));
+}
+
+{
+  // process_start refuses a command that is not installed
+  const { runProcTool } = await import('../src/processes.js');
+  const bad = runProcTool('process_start', { name: 'nope-' + Date.now(), command: 'definitely-not-installed-xyz --serve' }, TMP);
+  check('processes: a command that is not installed is an error, not "Started"',
+    /not installed|did not start|not found/i.test(bad.output) && !/^Started/.test(bad.output), bad.output);
 }
 
 // ── regressions found by the repo-wide review ──

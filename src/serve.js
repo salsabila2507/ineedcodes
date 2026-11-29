@@ -82,6 +82,7 @@ const json = (res, code, body) => {
 
 export function startHttp(host, { port = 7777, token = '', hostname = '127.0.0.1' } = {}) {
   const listeners = new Set();   // one unsubscribe per open event stream
+  const streams = new Set();     // how to end the event streams that are open now
 
   // A tokenless server still must not take work from a web page someone has
   // open: a browser sends Origin (and a non-JSON content type sails through a
@@ -117,6 +118,7 @@ export function startHttp(host, { port = 7777, token = '', hostname = '127.0.0.1
       const push = event => res.write('event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n');
       const off = host.subscribe(push);
       listeners.add(off);
+      streams.add(() => { try { res.end(); } catch {} });
       const beat = setInterval(() => res.write(': ping\n\n'), 15_000);
       // the response closing is what means the app went away; req 'close' fires
       // as soon as the request body ends, which would drop the stream at once
@@ -160,7 +162,15 @@ export function startHttp(host, { port = 7777, token = '', hostname = '127.0.0.1
       const actual = server.address();
       resolve({
         port: typeof actual === 'object' && actual ? actual.port : port,
-        close: () => new Promise(done => { for (const off of listeners) off(); listeners.clear(); server.close(() => done()); })
+        close: () => new Promise(done => {
+          for (const off of listeners) off();
+          listeners.clear();
+          // an /events response stays open until it is ended, and server.close()
+          // waits on its connections: without this, close() never resolves
+          for (const end of streams) { try { end(); } catch {} }
+          streams.clear();
+          server.close(() => done());
+        })
       });
     });
   });
@@ -227,7 +237,10 @@ export async function startTelegram(host, { token, chats = [], apiBase = process
       return reply(chatId, [s.busy ? 'Working now.' : 'Ready.', `folder: ${s.cwd}`, `model: ${s.model || '(not set)'}`, s.queued ? `queued: ${s.queued}` : ''].filter(Boolean).join('\n'));
     }
     if (/^\/stop\b/.test(text)) return reply(chatId, 'Use the terminal to stop a running task; this chat cannot interrupt it.');
-    await reply(chatId, 'Working on it: ' + text.slice(0, 200));
+    // the acknowledgement is a courtesy: a 429 or a network blip must not lose the
+    // task, so the submit happens whatever the send does
+    await reply(chatId, 'Working on it: ' + text.slice(0, 200))
+      .catch(err => console.error('ineed: could not acknowledge the telegram message: ' + String(err?.message ?? err)));
     // the queue serializes the work; this loop must keep reading updates while
     // it runs, or /status and other chats would wait for the task to finish
     host.submit(text).then(async r => {
@@ -235,7 +248,8 @@ export async function startTelegram(host, { token, chats = [], apiBase = process
       const changed = Array.isArray(r.changed) && r.changed.length ? '\n\n' + (r.partial ? 'changed before the error: ' : 'changed: ') + r.changed.slice(0, 12).join(', ') : '';
       // plain text only: model output can contain anything, and markdown or HTML
       // parsing would turn that into a broken or spoofed message
-      await reply(chatId, `> ${text.slice(0, 200)}\n\n${body}${changed}`).catch(() => {});
+      await reply(chatId, `> ${text.slice(0, 200)}\n\n${body}${changed}`)
+        .catch(err => console.error('ineed: could not send the telegram answer: ' + String(err?.message ?? err)));
     }).catch(() => {});
   };
 

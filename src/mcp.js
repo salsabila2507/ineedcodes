@@ -38,8 +38,11 @@ class McpServer {
         return reject(new Error(`cannot start MCP server ${this.name}: ${err.message}`));
       }
       this.child = child;
+      // a multibyte character can be split across two reads: a per-chunk toString
+      // turned it into U+FFFD, silently corrupting tool output
+      const decoder = new TextDecoder();
       child.stdout.on('data', chunk => {
-        this.buffer += chunk.toString();
+        this.buffer += decoder.decode(chunk, { stream: true });
         let idx;
         while ((idx = this.buffer.indexOf('\n')) >= 0) {
           const line = this.buffer.slice(0, idx).trim();
@@ -156,8 +159,15 @@ export class McpManager {
   }
 
   async loadFromConfig() {
+    let text = null;
+    try { text = fs.readFileSync(MCP_CONFIG_FILE, 'utf8'); } catch { return []; }
     let cfg;
-    try { cfg = JSON.parse(fs.readFileSync(MCP_CONFIG_FILE, 'utf8')); } catch { return []; }
+    try {
+      cfg = JSON.parse(text);
+    } catch (err) {
+      // a trailing comma here used to mean "no MCP servers", with no hint why
+      return [{ error: 'mcp.json is not valid JSON: ' + String(err?.message ?? err).slice(0, 120) }];
+    }
     const errors = [];
     for (const [name, spec] of Object.entries(cfg)) {
       if (!spec?.command) { errors.push(`mcp: ${name} has no command`); continue; }
