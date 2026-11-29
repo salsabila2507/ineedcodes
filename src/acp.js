@@ -187,6 +187,8 @@ export function startAgent({ command, args = [], cwd, env = process.env, onUpdat
       } catch {}
     },
     get sessionId() { return sessionId; },
+    get alive() { return !dead; },
+    get deadReason() { return dead; },
     async initialize() {
       const r = (await request('initialize', {
         protocolVersion: PROTOCOL_VERSION,

@@ -21,7 +21,7 @@ import { spawnSync } from 'node:child_process';
 import { mcpConfigured } from './mcp.js';
 import { listSkills, findSkill, devKeyword } from './skills.js';
 import { runInit } from './init.js';
-import { acpRoute, acpModels, acpTurn, closeAcp } from './acpsession.js';
+import { acpRoute, acpModels, acpTurn, closeAcp, resetAgents } from './acpsession.js';
 
 function currentBranch(cwd) {
   const r = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, encoding: 'utf8' });
@@ -251,12 +251,22 @@ function wrapPlain(t, width) {
   const out = [];
   for (const raw of String(t).split('\n')) {
     if (raw === '') { out.push(''); continue; }
-    for (let i = 0; i < raw.length; i += width) out.push(raw.slice(i, i + width));
+    // by display width, not by code units: a wide glyph takes two columns and
+    // slicing by count pushed the row past the terminal and over the status bar
+    let line = '';
+    let used = 0;
+    for (const ch of raw) {
+      const w = cpWidth(ch) || 0;
+      if (used + w > width && line) { out.push(line); line = ''; used = 0; }
+      line += ch;
+      used += w;
+    }
+    out.push(line);
   }
   return out;
 }
 
-export async function startSession(cfg, { fresh = false, resume = null } = {}) {
+export async function startSession(cfg, { fresh = false, resume = null, resumeId = null } = {}) {
   const state = normalize(cfg);
   setTheme(state.theme);   // theme tokens color the whole TUI from the first paint
   let history = resume?.length ? [...resume] : [];
@@ -293,7 +303,9 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
   const workerWork = new Map();   // worker id -> what it is doing right now
   let lastProgressAt = 0;        // plain-mode progress throttle
   let activeOp = null;   // in-flight /model or /compact, so Ctrl+C can cancel it
-  let sessionId = null;
+  // a resumed conversation keeps its identity, so saving it again updates the same
+  // file instead of writing a second copy next to it
+  let sessionId = resumeId ?? null;
   let lastBoost = null;
   let usage = { input: 0, output: 0 };
   // cost visibility: people cannot budget what they cannot see. Tokens are
@@ -1159,7 +1171,11 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
       say(red('  No theme named ' + t + '.'));
     },
     '/clear': async () => {
+      resetAgents();   // an agent that remembers the old conversation must go too
       history = [];
+      chatLines.length = 0;   // what is on screen is part of the conversation
+      resetStream();
+      if (TUI) redrawChat();
       if (sessionId) {
         const savedId = sessionId;
         sessionId = null;
@@ -1228,6 +1244,12 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
       if (setting === 'shell' && ['allow', 'ask'].includes(value)) { Object.assign(state, normalize({ ...state, permShell: value })); persist(); say(green('  shell perm: ' + value)); return; }
       if (setting === 'models' || setting === 'modelsuffix') {
         const v = parts.slice(1).join(' ').trim();
+        // with no value, report; clearing needs an explicit off/all/none
+        if (!v) {
+          say(dim('  model list filter: ') + (state.modelSuffix ? bold(state.modelSuffix) : 'all models')
+            + dim('  set: /config models <ending>  clear: /config models off'));
+          return;
+        }
         applyModelSuffix(/^(off|all|none|-)$/i.test(v) ? '' : v);
         return;
       }
@@ -1454,7 +1476,18 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
       busy = true;
       say(dim('   Compacting conversation...'));
       const before = history.reduce((n, m) => n + (m.content?.length ?? 0) + 24, 0);
-      history = await compactHistory(state, history, { force: true, onNote: n => say(dim('  ◇ ' + n)) });
+      // its own controller: without one, Ctrl+C here quit the app mid-compaction
+      const cop = new AbortController();
+      activeOp = cop;
+      try {
+        history = await compactHistory(state, history, { force: true, signal: cop.signal, onNote: n => say(dim('  ◇ ' + n)) });
+      } catch (err) {
+        busy = false;
+        say(cop.signal.aborted ? dim('   Compaction cancelled.') : red('  ✗ ' + String(err?.message ?? err)));
+        return afterTask();
+      } finally {
+        if (activeOp === cop) activeOp = null;
+      }
       const after = history.reduce((n, m) => n + (m.content?.length ?? 0) + 24, 0);
       say(after < before ? green(`   Compact: ${(before / 1024).toFixed(1)}k -> ${(after / 1024).toFixed(1)}k chars.`) : dim('   Conversation too small to compact further.'));
       busy = false;
@@ -1594,6 +1627,7 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
       return;
     }
     if (input === '/new') {
+      resetAgents();
       let code = null;
       if (history.length) {
         try { code = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, history }); } catch {}
@@ -1607,6 +1641,7 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
       return;
     }
     if (input === '/resume' || input.startsWith('/resume ')) {
+      resetAgents();
       const codeArg = input === '/resume' ? '' : input.slice(8).trim();
       busy = true;
       const list = listSessions();
@@ -1686,7 +1721,14 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
         setTheme(state.theme);
         say(green('Ready. ' + state.provider + ' -> ' + state.model));
         if (TUI) layout();
-      } catch { busy = false; say(red('Setup aborted. Nothing changed.')); return afterTask(); }
+      } catch {
+        busy = false;
+        say(red('Setup aborted. Nothing changed.'));
+        // a hidden answer that was cancelled stays in rl.line, and the next
+        // prompt would paint it in the clear
+        clearQuestionLine();
+        return afterTask();
+      }
       busy = false;
       return afterTask();
     }
@@ -1723,6 +1765,12 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
     // to memorize /provider or /model before their first task
     const shortcut = shortcutCommand(input);
     if (shortcut) return handle(shortcut);
+    // a slash command that matched nothing is a typo, not a task: sending it to the
+    // model costs money and can end in a tool call the user never asked for
+    if (input.startsWith('/') && !input.includes(' ')) {
+      say(red('  unknown command: ' + input) + dim('  /help lists them all.'));
+      return afterTask();
+    }
     return runTask(input);
   }
 
@@ -2063,6 +2111,16 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
     screen.at(chatBot, 1);
   }
 
+  // drops whatever a cancelled question left on the line, in both modes
+  function clearQuestionLine() {
+    try { rl.line = ''; } catch {}
+    try { stagedPaste = ''; } catch {}
+    try { typedAhead = ''; } catch {}
+    try { drawInputBox(); } catch {}
+    // readline repaints its own buffer: ask it to redraw the now-empty line
+    try { rl._refreshLine?.(); } catch {}
+  }
+
   function redrawChat() {
     // build the whole frame in one buffer, then paint once: no flicker.
     // viewStart is an absolute anchor: while scrolled back, new output must not
@@ -2393,7 +2451,10 @@ export async function startSession(cfg, { fresh = false, resume = null } = {}) {
     if (key.name === 'backspace') typedAhead = typedAhead.slice(0, -1);
     else if (ENTER(key)) { typedAhead = ''; if (menuOpen) clearMenu(); }
     else if (key.ctrl || !ch || ch < ' ') { forward(); return; }
-    else typedAhead += ch;
+    // while a question owns the line (an approval, a hidden key, a name), the
+    // characters belong to that question and must never be painted or kept
+    else if (!askPending) typedAhead += ch;
+    else { forward(); return; }
     drawInputBox();
     updateMenu(typedAhead);
     scrollRegion();

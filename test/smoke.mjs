@@ -1204,6 +1204,45 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   server.close();
 }
 
+// ── regressions found by the repo-wide review ──
+{
+  const { runTool } = await import('../src/tools.js');
+  const dir = fs.mkdtempSync(path.join(TMP, 'review-'));
+  // a replacement holding $& must go in as text, not as a regex substitution
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'aaa\nBBB\nccc\nddd\n');
+  const edited = runTool('edit_file', { path: 'a.txt', search: 'BBB', replace: "value=$'" }, dir);
+  const after = fs.readFileSync(path.join(dir, 'a.txt'), 'utf8');
+  check('tools: edit_file inserts the replacement literally, dollars and quotes included',
+    after === "aaa\nvalue=$'\nccc\nddd\n" && /Edited/.test(edited.output), JSON.stringify(after));
+
+  // write_file without content must not empty the file
+  fs.writeFileSync(path.join(dir, 'b.txt'), 'keep me\n');
+  const noContent = runTool('write_file', { path: 'b.txt' }, dir);
+  check('tools: write_file without a content string refuses instead of truncating',
+    fs.readFileSync(path.join(dir, 'b.txt'), 'utf8') === 'keep me\n' && /content/.test(noContent.output), noContent.output);
+
+  // /re/i used to throw on the doubled flag and then match nothing
+  fs.writeFileSync(path.join(dir, 'c.txt'), 'Hello World\n');
+  const found = runTool('search_text', { pattern: '/hello/i' }, dir);
+  check('tools: a case-insensitive regex pattern really matches', /c\.txt:1:/.test(found.output), found.output);
+}
+
+{
+  // the last SSE event may end without a newline; its text must not be lost
+  const { chat } = await import('../src/provider.js');
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n');
+    res.end('data: {"choices":[{"delta":{"content":" world"}}]}');
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const cfg = { baseUrl: 'http://127.0.0.1:' + srv.address().port + '/v1', apiKey: 'k', model: 'm', stream: true };
+  const answer = await chat(cfg, [{ role: 'user', content: 'hi' }], [], null, null, null).catch(e => 'ERR ' + e.message);
+  srv.close();
+  check('provider: a final event with no trailing newline still counts',
+    typeof answer === 'object' && answer?.content === 'Hello world', JSON.stringify(answer).slice(0, 200));
+}
+
 // ── remote control: the same task queue behind HTTP and Telegram ──
 {
   const { createHost, startHttp, startTelegram } = await import('../src/serve.js');
@@ -1215,9 +1254,13 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   const host = createHost(cfg, { cwd: work, onEvent: e => events.push(e.type) });
   const http1 = await startHttp(host, { port: 0, token: 't0k' });
   const base = 'http://127.0.0.1:' + http1.port;
-  const health = await fetch(base + '/health').then(r => r.json());
-  check('serve: /health answers without a token and names the folder and model',
-    health.ok === true && health.cwd === work && health.model === 'mock-mini' && health.busy === false, JSON.stringify(health));
+  // a health check is not a public window into the machine: it needs the token like
+  // everything else, and it names neither the working folder nor the model
+  const healthOpen = await fetch(base + '/health');
+  const health = await fetch(base + '/health', { headers: { authorization: 'Bearer t0k' } }).then(r => r.json());
+  check('serve: /health needs the token and never names the folder or model',
+    healthOpen.status === 401 && health.ok === true && health.busy === false
+      && !('cwd' in health) && !('model' in health), healthOpen.status + ' ' + JSON.stringify(health));
   const denied = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"text":"hi"}' });
   check('serve: /task without the token is refused', denied.status === 401);
   const browser = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'text/plain', origin: 'https://evil.example' }, body: '{"text":"rm -rf ~"}' });

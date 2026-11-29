@@ -385,12 +385,17 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
       // still respected, because only consecutive reads are grouped.
       const runOneCall = async call => {
         let input = {};
-        try { input = JSON.parse(call.function?.arguments || '{}'); } catch {}
+        let cutOff = null;
+        const rawArgs = String(call.function?.arguments ?? '');
+        try { input = JSON.parse(rawArgs || '{}'); } catch { cutOff = rawArgs; }
         hooks.onTool?.(call.function?.name, input);
         let result;
         let resultRendered = false;   // some hooks render the result themselves
-        // enforce the role's tool allowlist at execution time, not just listing time
-        if (extra.toolFilter && !extra.toolFilter.includes(call.function?.name)) {
+        // a truncated or malformed call must be reported as that, never run with
+        // empty arguments: doing so turned a cut-off shell call into a crash
+        if (cutOff !== null) {
+          result = { output: `Error: the arguments for ${call.function?.name} were not valid JSON, so the call was not run. Send the call again with complete arguments. Got: ${trunc(cutOff, 120)}` };
+        } else if (extra.toolFilter && !extra.toolFilter.includes(call.function?.name)) {
           result = { output: `Refused: your role is not allowed to use ${call.function?.name}. Report what you need instead.` };
         } else if (spawnResults.has(call.id)) {
           result = { output: workerResultText(spawnResults.get(call.id)) };
@@ -516,7 +521,19 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
             }
           }
         }
-        return { output: String(result.output).slice(0, 20_000), resultRendered };
+        // a branch that threw or forgot to answer must still produce a result the
+        // model can read, instead of failing the whole objective with a TypeError
+        if (!result || typeof result.output !== 'string') {
+          return { output: `Error: the tool ${call.function?.name} did not produce a result.`, resultRendered };
+        }
+        return { output: result.output.slice(0, 20_000), resultRendered };
+      };
+      const safeCall = async call => {
+        try {
+          return await runOneCall(call);
+        } catch (err) {
+          return { output: `Error: ${call.function?.name} failed: ${String(err?.message ?? err).slice(0, 300)}` };
+        }
       };
 
       const PARALLEL_READS = Math.min(8, Math.max(2, Number(cfg.parallelReads) || 6));
@@ -530,7 +547,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
             if (ctrl.signal.aborted) { out[i] = { output: 'Stopped by the user.' }; continue; }
             const call = group[i];
             const key = JSON.stringify([call.function?.name, call.function?.arguments]);
-            if (!readCache.has(key)) readCache.set(key, runOneCall(call));
+            if (!readCache.has(key)) readCache.set(key, safeCall(call));
             out[i] = await readCache.get(key);
           }
         };
@@ -550,7 +567,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
           && !(extra.toolFilter && !extra.toolFilter.includes(call.function?.name))
           && isReadOnlyTool(call.function?.name);
         if (!parallelSafe) {
-          const r = await runOneCall(call);
+          const r = await safeCall(call);
           if (!r.resultRendered) hooks.onResult?.(r.output, call.function?.name);
           messages.push({ role: 'tool', tool_call_id: call.id, content: r.output });
           ci++;

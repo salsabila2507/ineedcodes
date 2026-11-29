@@ -104,10 +104,12 @@ export function startHttp(host, { port = 7777, token = '', hostname = '127.0.0.1
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     if (!hostAllowed(req)) return json(res, 421, { ok: false, error: 'wrong host' });
-    if (req.method === 'GET' && url.pathname === '/health') {
-      return json(res, 200, { ok: true, version: 1, ...host.status() });
-    }
     if (!allowed(req)) return json(res, 401, { ok: false, error: token ? 'missing or wrong token' : 'this call did not come from a local app: send JSON without a browser Origin, or start the server with --token' });
+    if (req.method === 'GET' && url.pathname === '/health') {
+      // an unauthenticated health check used to leak the working folder and model
+      const st = host.status();
+      return json(res, 200, { ok: true, version: 1, busy: Boolean(st.busy), queued: st.queued ?? 0 });
+    }
 
     if (req.method === 'GET' && url.pathname === '/events') {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
@@ -124,11 +126,23 @@ export function startHttp(host, { port = 7777, token = '', hostname = '127.0.0.1
 
     if (req.method === 'POST' && url.pathname === '/task') {
       let body = '';
+      let size = 0;
+      let tooBig = false;
       req.on('data', chunk => {
+        if (tooBig) return;
+        size += chunk.length;   // bytes, not UTF-16 units
+        if (size > 100_000) {
+          tooBig = true;
+          // answer instead of destroying the socket: a destroyed request shows up
+          // in the client as a network error, not as "your body is too large"
+          json(res, 413, { ok: false, error: 'body too large: send less than 100 KB of text' });
+          req.resume();   // drain, so the response is delivered
+          return;
+        }
         body += chunk;
-        if (body.length > 100_000) req.destroy();
       });
       req.on('end', () => {
+        if (tooBig) return;
         let text = '';
         try { text = String(JSON.parse(body || '{}').text ?? ''); } catch { return json(res, 400, { ok: false, error: 'body must be JSON: {"text": "..."}' }); }
         if (!text.trim()) return json(res, 400, { ok: false, error: 'text is required' });
@@ -225,14 +239,24 @@ export async function startTelegram(host, { token, chats = [], apiBase = process
     }).catch(() => {});
   };
 
+  // one call before anything is announced: a wrong token answers 401 here, where
+  // the caller can still say so, instead of a poll loop that retries in silence
+  await call('getMe', {});
+
   (async () => {
+    let failures = 0;
     while (running) {
       let updates = [];
       try {
         updates = await call('getUpdates', { offset, timeout: 30, allowed_updates: ['message'] });
+        failures = 0;
       } catch (err) {
         if (signal?.aborted) return;
-        // a bad token or no network: wait, then try again instead of dying
+        // a flaky network or a revoked token: say so once, then keep trying quietly
+        failures += 1;
+        if (failures === 1 || failures % 20 === 0) {
+          console.error('ineed: telegram ' + (String(err?.message ?? err).slice(0, 160)) + ' (retrying)');
+        }
         await new Promise(r => setTimeout(r, 3000));
         continue;
       }

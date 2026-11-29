@@ -45,10 +45,13 @@ export async function catalogFor(agentId, { cwd = process.cwd(), fresh = false }
   const where = detect([agent])[0];
   if (!where?.found) return null;
   let session = null;
-  // a slow or hung agent must not hold the model picker open forever
+  // a slow or hung agent must not hold the model picker open forever, and the
+  // connection that lands after the timeout must not survive as an orphan
+  const attempt = connect({ command: where.command, args: agent.args, cwd });
   const timer = new Promise(resolve => setTimeout(() => resolve(null), 8000));
   try {
-    session = await Promise.race([connect({ command: where.command, args: agent.args, cwd }), timer]);
+    session = await Promise.race([attempt, timer]);
+    if (!session) attempt.then(late => late?.agent?.stop()).catch(() => {});
     if (!session) return null;
     const option = (session.agent.configOptions ?? []).find(o => o.category === 'model') ?? null;
     const entry = {
@@ -58,8 +61,11 @@ export async function catalogFor(agentId, { cwd = process.cwd(), fresh = false }
       current: option?.currentValue ?? null
     };
     if (!entry.models.length) return null;
-    cache[agent.id] = entry;
-    writeCache(cache);
+    // read again right before writing: catalogues are fetched for several agents at
+    // once, and a snapshot taken earlier would drop the others
+    const freshCache = readCache();
+    freshCache[agent.id] = entry;
+    writeCache(freshCache);
     return entry;
   } catch {
     return null;
@@ -89,10 +95,15 @@ function snapshot(cwd) {
   const git = spawnSync('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd, encoding: 'utf8' });
   if (git.status === 0 && typeof git.stdout === 'string') {
     const map = new Map();
-    for (const entry of git.stdout.split('\0')) {
+    const records = git.stdout.split('\0');
+    for (let i = 0; i < records.length; i++) {
+      const entry = records[i];
       if (!entry) continue;
       const status = entry.slice(0, 2);
       const file = entry.slice(3);
+      // a rename or a copy carries its source path as the next record: skip it,
+      // or it is read as a file of its own
+      if (status[0] === 'R' || status[0] === 'C') i++;
       if (file) map.set(file, status);
     }
     return { kind: 'git', map };
@@ -186,9 +197,13 @@ async function open(agent, cwd, model, { onUpdate, onPermission, env }) {
   const key = agent.id + '|' + model + '|' + cwd;
   const cached = live.get(key);
   if (cached) {
-    cached.sink.onUpdate = onUpdate;
-    cached.sink.onPermission = onPermission;
-    return cached.client;
+    // a client whose turn ended in the stuck path is dead: a new one is started
+    if (cached.client.alive === false) live.delete(key);
+    else {
+      cached.sink.onUpdate = onUpdate;
+      cached.sink.onPermission = onPermission;
+      return cached.client;
+    }
   }
   const sink = { onUpdate, onPermission };
   const relay = {
@@ -223,7 +238,14 @@ async function open(agent, cwd, model, { onUpdate, onPermission, env }) {
       writeCache(cache);
       throw new Error(agent.name + ' does not offer "' + model + '" any more. Type /model to pick another.');
     }
-    if (option.currentValue !== model) await client.setConfig(option.id, model);
+    if (option.currentValue !== model) {
+      try {
+        await client.setConfig(option.id, model);
+      } catch (err) {
+        client.stop();
+        throw err;
+      }
+    }
   }
   live.set(key, { client, sink });
   return client;
@@ -242,10 +264,12 @@ async function attempt({ model, text, cwd, hooks, signal, history, env }) {
   if (!route) throw new Error('not an agent model: ' + model);
   const { agent, model: modelId } = route;
   let answer = '';
+  let touched = false;   // did the agent run or edit anything this turn?
   const onUpdate = update => {
     const d = describeUpdate(update);
     if (!d) return;
     if (d.stream) { answer += d.text; hooks.onDelta?.(d.text); return; }
+    touched = true;
     hooks.onAcpLine?.(d.line);
   };
   // the agent's permission questions land on the same approval prompt ineed uses
@@ -289,7 +313,7 @@ async function attempt({ model, text, cwd, hooks, signal, history, env }) {
   try {
     hooks.onText?.('');
     const res = await client.prompt(payload);
-    return { answer: answer.trim(), changed: diffSnapshots(before, snapshot(cwd)), ran: [], usage: null, stopReason: res?.stopReason ?? 'end_turn' };
+    return { answer: answer.trim(), changed: diffSnapshots(before, snapshot(cwd)), ran: [], usage: null, stopReason: res?.stopReason ?? 'end_turn', touched };
   } catch (err) {
     if (signal?.aborted || err?.code === 'cancelled') {
       return { answer: answer.trim(), changed: diffSnapshots(before, snapshot(cwd)), ran: [], usage: null, aborted: true, stopReason: 'stopped' };
@@ -304,22 +328,39 @@ async function attempt({ model, text, cwd, hooks, signal, history, env }) {
 // the same task is tried on the next agent this machine has, and the user is told
 // which one answered: a broken agent should never be the end of the work.
 export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, signal, history = [], env, fallback = true }) {
-  const chain = fallback ? await fallbackChain(model, { cwd }).catch(() => [model]) : [model];
+  // the chosen agent runs first, and the other agents are looked up only after it
+  // fails: probing every installed agent up front made every turn slow
+  const tried = [];
+  let queue = [model];
   let last = null;
-  for (let i = 0; i < chain.length; i++) {
-    const candidate = chain[i];
+  while (queue.length) {
+    const candidate = queue.shift();
+    tried.push(candidate);
     try {
       const result = await attempt({ model: candidate, text, cwd, hooks, signal, history, env });
-      if (!String(result.answer ?? '').trim() && result.stopReason !== 'cancelled') {
-        throw new Error('the agent finished without an answer');
-      }
-      if (i > 0) hooks.onFallback?.(candidate, null);
+      // an interrupted turn is not a failure, and a turn that already ran tools or
+      // edited files must not be repeated somewhere else
+      const empty = !result.aborted && result.stopReason !== 'cancelled' && !result.touched
+        && !String(result.answer ?? '').trim();
+      if (empty) throw new Error('the agent finished without an answer');
+      if (tried.length > 1) hooks.onFallback?.(candidate, null);
       return result;
     } catch (err) {
       last = err;
-      if (signal?.aborted || !triesAnother(err) || i === chain.length - 1) throw err;
-      hooks.onFallback?.(chain[i + 1], err);
+      if (signal?.aborted || !triesAnother(err) || !fallback) throw err;
+      if (!queue.length) {
+        const chain = await fallbackChain(model, { cwd }).catch(() => [model]);
+        queue = chain.filter(c => !tried.includes(c));
+      }
+      if (!queue.length) throw err;
+      hooks.onFallback?.(queue[0], err);
     }
   }
   throw last ?? new Error('no agent could run this');
+}
+
+// A session reset (/clear, /new, /resume) must not keep talking to an agent that
+// still remembers the conversation the user just threw away.
+export function resetAgents() {
+  closeAcp();
 }

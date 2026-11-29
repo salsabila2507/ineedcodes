@@ -131,7 +131,18 @@ function applyEnv(cfg, field, value) {
 
 export function loadConfig() {
   let raw = null;
-  try { raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch {}
+  let text = null;
+  try { text = fs.readFileSync(CONFIG_FILE, 'utf8'); } catch {}
+  if (text !== null) {
+    try { raw = JSON.parse(text); } catch {
+      // the file is there but unreadable: keep a copy, so the providers and keys it
+      // held are never lost when setup writes a fresh config over it
+      try { fs.copyFileSync(CONFIG_FILE, CONFIG_FILE + '.broken-' + Date.now()); } catch {}
+      try {
+        process.emitWarning('ineed: ' + CONFIG_FILE + ' could not be read; a copy was kept beside it as .broken-<time>');
+      } catch {}
+    }
+  }
   const cfg = normalize(raw ?? {});
   for (const field of Object.keys(envOverrides)) delete envOverrides[field];
   // env overrides win over the file: switch provider or run headless with no
@@ -153,7 +164,11 @@ export function saveConfig(c) {
     if (PROVIDER_FIELDS.has(field) && onDisk.provider !== provider) continue;
     if (onDisk[field] === env) onDisk[field] = file;
   }
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(normalize(onDisk), null, 2) + '\n', { mode: 0o600 });
+  // write then rename: a crash mid-save must never leave a truncated file, which
+  // the next start would read as "no config" and then overwrite with an empty one
+  const tmp = CONFIG_FILE + '.tmp-' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(normalize(onDisk), null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(tmp, CONFIG_FILE);
   try { fs.chmodSync(CONFIG_FILE, 0o600); } catch {}
   if (process.platform === 'win32') {
     // NTFS has no POSIX mode bits, so 0600 is a no-op there. Match the Linux

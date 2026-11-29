@@ -310,6 +310,7 @@ async function readStream(res, onDelta, signal) {
   if (signal?.aborted) cancel();
   const decoder = new TextDecoder();
   let buffer = '';
+  let raw = '';   // everything the body carried, for the "ignored stream:true" fallback
   let content = '';
   const toolCalls = new Map();
   let usage = null;
@@ -325,34 +326,44 @@ async function readStream(res, onDelta, signal) {
   };
   armStall();
   try {
+    // one place reads a line, so the last partial line is handled the same way as
+    // the others: a stream that ends without a newline must not lose its tail
+    const takeLine = line => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) return;
+      const payload = trimmed.slice(5).trim();
+      if (payload === '[DONE]') return;
+      let ev;
+      try { ev = JSON.parse(payload); } catch { return; }
+      if (ev.usage) usage = ev.usage;
+      const d = ev.choices?.[0]?.delta;
+      if (!d) return;
+      if (d.role) role = d.role;
+      if (d.content) {
+        const chunkText = normalizeContent(d.content);
+        if (chunkText) {
+          content += chunkText;
+          onDelta?.(chunkText);
+        }
+      }
+      mergeToolDeltas(toolCalls, d.tool_calls);
+    };
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       armStall();
-      buffer += decoder.decode(value, { stream: true });
+      const text = decoder.decode(value, { stream: true });
+      raw = (raw + text).slice(0, 400_000);   // the fallback below needs the whole body
+      buffer += text;
       let idx;
       while ((idx = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, idx).trim();
+        takeLine(buffer.slice(0, idx));
         buffer = buffer.slice(idx + 1);
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (payload === '[DONE]') continue;
-        let ev;
-        try { ev = JSON.parse(payload); } catch { continue; }
-        if (ev.usage) usage = ev.usage;
-        const d = ev.choices?.[0]?.delta;
-        if (!d) continue;
-        if (d.role) role = d.role;
-        if (d.content) {
-          const chunkText = normalizeContent(d.content);
-          if (chunkText) {
-            content += chunkText;
-            onDelta?.(chunkText);
-          }
-        }
-        mergeToolDeltas(toolCalls, d.tool_calls);
       }
     }
+    buffer += decoder.decode();
+    if (buffer.trim()) takeLine(buffer);
+    buffer = raw;
   } finally {
     clearTimeout(stall);
     signal?.removeEventListener('abort', cancel);

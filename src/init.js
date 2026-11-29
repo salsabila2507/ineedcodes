@@ -121,7 +121,7 @@ export function buildReport(cwd) {
     `- Languages: ${top || 'none detected'}`,
     `- Frameworks/tools: ${d.frameworks.length ? d.frameworks.join(', ') : 'none detected'}`,
     pkgMgr ? `- Package manager: ${pkgMgr}` : null,
-    d.truncated ? `- Note: folder scan truncated at ${MAX_FILES} files` : null,
+    truncated ? `- Note: folder scan truncated at ${MAX_FILES} files` : null,
     '',
     '## Commands',
     '',

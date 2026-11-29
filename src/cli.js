@@ -113,6 +113,9 @@ if (args[0] === 'skills-sync') {
 // (Telegram). Both run in the current folder with the saved provider and model
 if (args[0] === 'serve' || args[0] === 'telegram') {
   const flag = (name, fallback = '') => {
+    // both --port 8080 and --port=8080, since people type both
+    const joined = args.find(a => a.startsWith('--' + name + '='));
+    if (joined) return joined.slice(name.length + 3) || fallback;
     const i = args.indexOf('--' + name);
     return i > 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : fallback;
   };
@@ -145,7 +148,19 @@ if (args[0] === 'serve' || args[0] === 'telegram') {
   if (args[0] === 'serve') {
     const port = Number(flag('port', String(cfg.servePort || 7777))) || 7777;
     const token = flag('token', cfg.serveToken || process.env.INEED_SERVE_TOKEN || '');
-    const server = await startHttp(host, { port, token });
+    let server;
+    try {
+      server = await startHttp(host, { port, token });
+    } catch (err) {
+      if (err?.code === 'EADDRINUSE') {
+        console.error(red('Port ' + port + ' is already in use.') + dim('  Try another one: ineed serve --port ' + (port + 1)));
+      } else if (err?.code === 'EACCES') {
+        console.error(red('Port ' + port + ' needs more permission than this user has.') + dim('  Try a port above 1024.'));
+      } else {
+        console.error(red('Could not start the server: ' + String(err?.message ?? err)));
+      }
+      process.exit(1);
+    }
     console.log(green('ineed is listening on ') + bold('http://127.0.0.1:' + server.port));
     console.log(dim('  folder: ' + cwd + '   model: ' + who));
     console.log(dim('  an app sends work with POST /task {"text": "..."} and follows GET /events'));
@@ -693,11 +708,16 @@ if (args.length > 0 && !['--reset', '--resume', '-r'].includes(args[0])) {
   const { startSession } = await import('./session.js');
   const wasFresh = fresh || process.env.INEED_FRESH === '1';
   let resumeHistory = null;
+  let resumeId = null;
   if (args[0] === '--resume' || args[0] === '-r') {
     const { listSessions } = await import('./sessions.js');
     const latest = listSessions()[0];
-    if (latest?.history?.length) { resumeHistory = latest.history; console.log(dim(`Resuming ${Math.floor(latest.history.length / 2)} turns.`)); }
+    if (latest?.history?.length) {
+      resumeHistory = latest.history;
+      resumeId = latest.id ?? null;
+      console.log(dim(`Resuming ${Math.floor(latest.history.length / 2)} turns.`));
+    }
     else console.log(dim('No saved session found. Starting fresh.'));
   }
-  await startSession(cfg, { fresh: wasFresh, resume: resumeHistory });
+  await startSession(cfg, { fresh: wasFresh, resume: resumeHistory, resumeId });
 }
