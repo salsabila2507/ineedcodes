@@ -44,8 +44,11 @@ export async function catalogFor(agentId, { cwd = process.cwd(), fresh = false }
   const where = detect([agent])[0];
   if (!where?.found) return null;
   let session = null;
+  // a slow or hung agent must not hold the model picker open forever
+  const timer = new Promise(resolve => setTimeout(() => resolve(null), 8000));
   try {
-    session = await connect({ command: where.command, args: agent.args, cwd });
+    session = await Promise.race([connect({ command: where.command, args: agent.args, cwd }), timer]);
+    if (!session) return null;
     const option = (session.agent.configOptions ?? []).find(o => o.category === 'model') ?? null;
     const entry = {
       at: Date.now(),
