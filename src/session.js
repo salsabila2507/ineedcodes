@@ -306,6 +306,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   // a resumed conversation keeps its identity, so saving it again updates the same
   // file instead of writing a second copy next to it
   let sessionId = resumeId ?? null;
+  let lastAnswer = '';   // the newest answer, so /copy has something to hand back
   let lastBoost = null;
   let usage = { input: 0, output: 0 };
   // cost visibility: people cannot budget what they cannot see. Tokens are
@@ -887,6 +888,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       if (streamFlushTimer) { clearTimeout(streamFlushTimer); streamFlushTimer = null; }
       if (TUI) flushStreamed();
       if (lastStreamedForHooks && TUI) process.stdout.write('\n');
+      if (res.answer) lastAnswer = String(res.answer);
       history = pushTurn(history, input, res);
       stopSpinner();
       // task over: the working line disappears (or changes to the verdict line)
@@ -1023,6 +1025,9 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       row('/resume', 'continue a saved session, /resume <code> like 1425-0609');
       row('/compact', 'shrink the conversation into a checkpoint');
       row('/clear', 'forget this conversation');
+      row('/acp', 'which outside agents this computer has');
+      row('/copy', 'copy the last answer (or /copy all) without the mouse');
+      row('/mouse', 'turn mouse capture off so you can select text by hand');
       say(T.muted('  ── advanced ──'));
       row('/boost', 'isolated git-worktree run: /boost <objective>');
       row('/init', 'scan this folder and write AGENTS.md for the agent');
@@ -1472,6 +1477,57 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       say(T.muted('  change model: /model   change provider: /provider   all commands: /help'));
       return;
     }
+    if (input === '/acp' || input.startsWith('/acp ')) {
+      // people type "ineed acp" here, which used to become a task for the model:
+      // answer the real question instead, from the same scan the cli uses
+      const { detect } = await import('./acp.js');
+      const list = detect();
+      say(dim('  agents ineed can drive') + dim('  no API key, each keeps its own sign-in'));
+      for (const a of list) {
+        say('  ' + (a.found ? T.success('✓') : T.muted('·')) + ' ' + bold(a.short.padEnd(5)) + dim(a.id.padEnd(12)) + (a.found ? T.text(a.why) : T.muted('not installed')));
+      }
+      const ready = list.filter(a => a.found);
+      say(dim(ready.length
+        ? '  use one with /model (ids look like ' + ready[0].short + ':…) or exit and run: ineed acp ' + ready[0].short
+        : '  install one from a terminal: ineed acp <agent>   (it offers to run the installer)'));
+      return afterTask();
+    }
+    if (input === '/copy' || input.startsWith('/copy ')) {
+      // the terminal's own selection is captured while mouse mode is on, so give
+      // the answer a way out: OSC 52 to the system clipboard, and a file always
+      const arg = input.split(/\s+/)[1] ?? '';
+      const all = arg === 'all';
+      const body = all
+        ? chatLines.map(l => plain(l)).join('\n').trim()
+        : (lastAnswer || chatLines.slice(-20).map(l => plain(l)).join('\n')).trim();
+      if (!body) { say(dim('  nothing to copy yet.')); return afterTask(); }
+      // beside the config, so a custom INEED_CONFIG_DIR keeps test runs separate
+      const file = path.join(process.env.INEED_CONFIG_DIR || path.join(os.homedir(), '.ineedcodes'), 'last-copy.txt');
+      let saved = false;
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, body + '\n');
+        saved = true;
+      } catch {}
+      // OSC 52 works in Windows Terminal, iTerm2, kitty, WezTerm and most modern
+      // terminals; where it is ignored the file path is the way out
+      try {
+        process.stdout.write('\x1b]52;c;' + Buffer.from(body, 'utf8').toString('base64') + '\x07');
+      } catch {}
+      say(green('  copied') + dim((all ? ' the whole conversation' : ' the last answer') + ' to the clipboard')
+        + (saved ? dim('   also saved to ' + file) : ''));
+      if (TUI) drawStatus();
+      return afterTask();
+    }
+    if (input === '/mouse') {
+      Object.assign(state, normalize({ ...state, mouse: !state.mouse }));
+      try { saveConfig(state); } catch {}
+      screen.mouse(state.mouse);
+      say(dim(state.mouse
+        ? '  mouse capture on: wheel scrolls, but the terminal cannot select text (use /copy)'
+        : '  mouse capture off: select and copy with the terminal as usual'));
+      return afterTask();
+    }
     if (input === '/compact') {
       busy = true;
       say(dim('   Compacting conversation...'));
@@ -1765,6 +1821,14 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     // to memorize /provider or /model before their first task
     const shortcut = shortcutCommand(input);
     if (shortcut) return handle(shortcut);
+    // a command meant for the shell is not a task either
+    if (/^ineed\b/i.test(input)) {
+      const hint = /\bacp\b/i.test(input)
+        ? '  that is a shell command. Inside a session: /acp lists the agents, /model picks one.'
+        : '  that is a shell command. Open another terminal for it, or type /help for what works here.';
+      say(yellow(hint));
+      return afterTask();
+    }
     // a slash command that matched nothing is a typo, not a task: sending it to the
     // model costs money and can end in a tool call the user never asked for
     if (input.startsWith('/') && !input.includes(' ')) {
@@ -2494,7 +2558,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       process.exit(0);
     });
   }
-  screen.mouse(true);
+  screen.mouse(state.mouse);
   layout({ clear: true });
   // first-open brand block: the ANSI-shadow logo leads the conversation once,
   // then scrolls away naturally. Falls back to the one-liner on narrow terms.

@@ -2503,6 +2503,19 @@ if (process.platform !== 'win32') {
       /agents: .*\boc\b/.test(out) && out.includes('oc:fake-1'), out.slice(-700));
   }
   {
+    // mouse capture blocks the terminal's own selection, so /copy is the way out
+    const { server, port } = await mock('default');
+    fs.writeFileSync(path.join(CFG, 'config.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:' + port + '/v1', apiKey: SECRET, model: 'mock-mini', permEdit: 'allow', permShell: 'allow' }), { mode: 0o600 });
+    const { code, out } = await run([], { input: 'say something\n/copy\n/exit\n' });
+    server.close();
+    const saved = path.join(CFG, 'last-copy.txt');
+    const body = fs.existsSync(saved) ? fs.readFileSync(saved, 'utf8').trim() : '';
+    check('session: /copy puts the answer on the clipboard and in a file',
+      code === 0 && out.includes('copied') && body.length > 0 && out.includes(']52;c;'), JSON.stringify({ body, tail: out.slice(-200) }));
+    fs.rmSync(saved, { force: true });
+  }
+
+  {
     // the chosen agent dies mid-turn: the next installed agent finishes the task
     const broken = fs.mkdtempSync(path.join(TMP, 'brokenbin-'));
     const shim = (name, mode) => fs.writeFileSync(path.join(broken, name),

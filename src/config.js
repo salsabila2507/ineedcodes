@@ -91,6 +91,9 @@ export function normalize(c) {
     memory: c.memory !== false,
     mcp: c.mcp !== false,
     tui: c.tui === true ? true : c.tui === false ? false : null,
+    // mouse capture is useful for scrolling and blocks text selection in most
+    // terminals, so it can be turned off when someone wants to copy by hand
+    mouse: c.mouse !== false,
     theme: ['light', 'mono', 'nord', 'dracula', 'synthwave'].includes(c.theme) ? c.theme : 'dark',
     humanize: c.humanize !== false,
     stream: c.stream === true,
