@@ -117,12 +117,18 @@ export function startAgent({ command, args = [], cwd, env = process.env, onUpdat
     if (dead) return;
     try { child.stdin.write(JSON.stringify(message) + '\n'); } catch { dead = 'the agent stopped reading'; }
   };
-  const request = (method, params) => new Promise((resolve, reject) => {
-    if (dead) return reject(new Error(dead));
-    const id = nextId++;
-    pending.set(id, { resolve, reject });
-    send({ jsonrpc: '2.0', id, method, params });
-  });
+  const request = (method, params) => {
+    const p = new Promise((resolve, reject) => {
+      if (dead) return reject(new Error(dead));
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      send({ jsonrpc: '2.0', id, method, params });
+    });
+    // a request nobody waits on any more (a cancelled turn, a raced connect) must
+    // not turn its rejection into a process-killing unhandled error
+    p.catch(() => {});
+    return p;
+  };
   const notify = (method, params) => send({ jsonrpc: '2.0', method, params });
 
   // the agent may ask us things; answer what we can and refuse the rest clearly

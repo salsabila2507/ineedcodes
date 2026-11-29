@@ -2347,7 +2347,8 @@ fs.rmSync(CFG, { recursive: true, force: true });
   }
 
   // an agent is told the session's story once, in a few lines, not the whole transcript
-  {
+  // (a shell shim stands in for the agent, so this runs where /bin/sh exists)
+  if (process.platform !== 'win32') {
     fs.rmSync(logFile, { force: true });
     const long = 'x'.repeat(5000);
     const story = [
