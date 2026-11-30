@@ -72,7 +72,25 @@ async function pickModelInteractive(models, initialId) {
   return r.value ? String(r.value) : '';
 }
 
-export async function wizard(ask, { fromCommand = false, save = true, modelSuffix = (loadConfig() ?? {}).modelSuffix ?? '' } = {}) {
+export async function wizard(askIn, { fromCommand = false, save = true, modelSuffix = (loadConfig() ?? {}).modelSuffix ?? '' } = {}) {
+  // Every question goes through this: "q" cancels the whole setup, and a session
+  // command typed here is refused instead of being stored as a value. Without it a
+  // typo left the wizard looking frozen, or saved "/exit" as an API key.
+  const ask = async (prompt, opts = {}) => {
+    for (;;) {
+      const answer = await askIn(prompt, opts);
+      const value = String(answer ?? '').trim();
+      if (/^(q|quit|exit|batal|cancel|\/cancel|\/exit|\/quit)$/i.test(value)) {
+        throw Object.assign(new Error('Setup cancelled. Nothing changed.'), { aborted: true });
+      }
+      if (value.startsWith('/') && !opts.allowSlash) {
+        console.log(red('   "' + value + '" is a command for inside a session, not an answer here.'));
+        console.log(dim('   Type the value, press Enter for the default, or q to cancel.'));
+        continue;
+      }
+      return answer;
+    }
+  };
   // the saved model-list filter decides what this wizard shows, never what counts
   // as a valid model: a typed id is still accepted as-is
   const shownModels = list => filterModels(list, modelSuffix);
@@ -104,7 +122,7 @@ export async function wizard(ask, { fromCommand = false, save = true, modelSuffi
   // Enter defaults to the first provider (OpenAI). The built-in ineed.codes
   // gateway is intentionally NOT offered here: it needs an admin-issued key.
   let baseUrl = '';
-  console.log(bold('1. Pick a provider') + dim(' (type a number, or paste any OpenAI-compatible base URL):'));
+  console.log(bold('1. Pick a provider') + dim(' (type a number, or paste any OpenAI-compatible base URL · q cancels):'));
   PROVIDERS.forEach((p, i) => console.log('   ' + (i + 1) + ') ' + p.name + dim('  ' + p.baseUrl)));
   console.log('   ' + (PROVIDERS.length + 1) + ') ' + 'Other' + dim('  (paste a base URL, e.g. http://localhost:1234/v1)'));
   while (true) {
@@ -224,6 +242,10 @@ export async function wizard(ask, { fromCommand = false, save = true, modelSuffi
       if (choice === '') abortIfEnded();
       if (/^m/i.test(choice)) model = await askModel(model);
       else if (/^s/i.test(choice)) saved = true;
+      else if (!/^r/i.test(choice)) {
+        console.log(dim('   Pick one: [r]etry the test, [m]odel, [s]ave anyway, or q to cancel.'));
+        continue;
+      }
       if (!saved) console.log(dim(`   Testing ${model}...`));
       continue;
     }
@@ -271,6 +293,10 @@ export async function wizard(ask, { fromCommand = false, save = true, modelSuffi
         try { models = await fetchModels({ baseUrl, apiKey, model: 'x', modelAlias }); } catch {}
       } else if (/^s/i.test(choice)) {
         saved = true;
+      } else {
+        // an unknown answer used to re-run the test in silence, which looks like the
+        // prompt went away: say the choices again and let them pick
+        console.log(dim('   Pick one: [r]etry key, [m]odel, [l]ist models, [b]ase url, [s]ave anyway, or q to cancel.'));
       }
     }
   }

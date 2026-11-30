@@ -280,6 +280,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   const approved = new Set(); // session-wide "always allow" grants
   const pendingLines = [];
   const steerQueue = [];      // notes typed while a task runs, injected mid-task
+  const pendingAnswers = [];  // y/n typed before a question appeared, for that question
 
   // Full-screen TUI: great in ANSI terminals (Linux/macOS/Windows Terminal), but
   // legacy Windows consoles garble alt-screen sequences. On win32 the TUI turns on
@@ -838,18 +839,25 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         const overwrites = (name === 'write_file' || name === 'copy_file' || name === 'move_file') && input2?.path
           && fs.existsSync(path.resolve(process.cwd(), String(input2.path))) ? T.warning('  (overwrites an existing file)') : '';
         say(T.warning('  ⚠ approval needed') + ' ' + T.command(name) + (detail ? T.muted(' ' + detail) : '') + overwrites);
-        const a = await ask('     [y] once (Enter) · [a] this session · [s] always (save) · [n] no: ', { onEof: 'n' });
+        const a = pendingAnswers.length
+          ? pendingAnswers.shift()
+          : await ask('     [y] once (Enter) · [a] this session · [s] always (save) · [n] no: ', { onEof: 'n' });
         const c = a.trim().toLowerCase();
         if (c === 's' || c === 'save' || c === 'simpan') {
           approved.add(cat);
           if (cat === 'edit') Object.assign(state, normalize({ ...state, permEdit: 'allow' }));
           if (cat === 'shell') Object.assign(state, normalize({ ...state, permShell: 'allow' }));
           saveConfig(state);
-          say(T.muted('     always allowed, saved to config. /perm safe to undo.'));
+          say(T.success('     ✓ always allowed') + T.muted('  saved to config. /perm safe to undo.'));
           return 'always';
         }
-        if (c === 'a' || c === 'always' || c === 'semua') { approved.add(cat); say(T.muted('     always allowed for this session.')); return 'always'; }
-        if (c === '' || c === 'y' || c === 'yes' || c === 'ya') return true;
+        if (c === 'a' || c === 'always' || c === 'semua') { approved.add(cat); say(T.success('     ✓ always allowed') + T.muted('  for this session')); return 'always'; }
+        if (c === '' || c === 'y' || c === 'yes' || c === 'ya') {
+          // say the decision was registered: a silent "yes" looks like nothing
+          // happened until the tool finishes
+          say(T.success('     ✓ approved once') + T.muted('  running it now'));
+          return true;
+        }
         if (c === 'n' || c === 'no' || c === 'tidak' || c === 'batal' || c === 'cancel') {
           say(T.muted('     denied.'));
           return false;
@@ -1158,6 +1166,15 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       const names = themeNames();
       const v = String(arg ?? '').trim().toLowerCase();
       if (names.includes(v)) return apply(v);
+      // an argument that is not a theme is a mistake, not an invitation to a prompt:
+      // asking here swallowed the next line of whatever the person typed
+      if (v && !process.stdin.isTTY) {
+        say(red('  No theme named ' + v + '.') + dim('  themes: ' + themeNames().join(', ')));
+        return;
+      }
+      if (v) {
+        say(red('  No theme named ' + v + '.') + dim('  pick one below, or press Enter to keep ' + getTheme() + '.'));
+      }
       const cur = getTheme();
       if (TUI) {
         // arrow-key picker, same as /model: live preview, Enter to keep
@@ -1220,6 +1237,13 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     if (!input) return;
     if (busy) {
       if (input === '/stop' || input.startsWith('/stop ') || input === 'stop') { activeRun?.abort(); say(dim('  (stopping...')); return; }
+      // "y" typed at an approval that has not been drawn yet used to become a steer
+      // note, so the question then saw nothing and denied: keep it for the question
+      if (/^(y|ya|yes|n|no|tidak|batal|cancel|a|s|always|semua|save|simpan)$/i.test(input)) {
+        pendingAnswers.push(input);
+        say(T.muted('  noted "' + input + '": it answers the next question'));
+        return;
+      }
       if (input.startsWith('/')) { pendingLines.push(input); return; }
       // a plain word like "provider" or "status" is a command, not a steer
       const asCommand = shortcutCommand(input);
@@ -1240,8 +1264,26 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       const parts = input.slice(8).trim().split(/\s+/);
       const [setting, value] = parts;
       const persist = () => { Object.assign(state, normalize({ ...state, mode })); saveConfig(state); if (TUI) drawStatus(); };
-      const needs = { model: 'run /model', mode: 'run /plan or /build' };
-      if (setting === 'model' || setting === 'mode') { say(dim('  ' + (needs[setting]))); return; }
+      if (setting === 'model') {
+        // "/config model <id>" read as an instruction and did nothing but point at
+        // /model; setting it directly is what the command promises
+        if (!value) {
+          say(dim('  model: ') + bold(state.model) + dim('  set: /config model <id>  pick: /model'));
+          return;
+        }
+        Object.assign(state, normalize({ ...state, model: value }));
+        persist();
+        say(green('  model: ' + state.model));
+        return;
+      }
+      if (setting === 'mode') {
+        if (!['build', 'plan'].includes(value)) { say(dim('  usage: /config mode build|plan')); return; }
+        Object.assign(state, normalize({ ...state, mode: value }));
+        mode = value;
+        persist();
+        say(green('  mode: ' + mode));
+        return;
+      }
       if (setting === 'reasoning' && ['low', 'high'].includes(value)) { Object.assign(state, normalize({ ...state, reasoning: value })); persist(); say(green('  reasoning: ' + value)); return; }
       if (setting === 'depth' && ['short', 'normal', 'deep'].includes(value)) { Object.assign(state, normalize({ ...state, explain: value })); persist(); say(green('  depth: ' + value)); return; }
       if (setting === 'memory' && ['on', 'off'].includes(value)) { Object.assign(state, normalize({ ...state, memory: value === 'on' })); saveConfig(state); say(green('  memory: ' + value)); return; }

@@ -1208,6 +1208,84 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   server.close();
 }
 
+// ── an approval answer typed ahead of the question still answers it ──
+{
+  let toolTurn = 0;
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', c => body += c);
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if ((req.url ?? '').includes('models')) return res.end(JSON.stringify({ data: [{ id: 'mock-mini' }] }));
+      toolTurn += 1;
+      if (toolTurn === 1) {
+        return res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'w', type: 'function', function: { name: 'write_file', arguments: JSON.stringify({ path: 'approved.txt', content: 'yes' }) } }] } }] }));
+      }
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'DONE' } }] }));
+    });
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const work = fs.mkdtempSync(path.join(TMP, 'appr-'));
+  fs.mkdirSync(CFG, { recursive: true });
+  fs.writeFileSync(path.join(CFG, 'config.json'), JSON.stringify({
+    baseUrl: 'http://127.0.0.1:' + srv.address().port + '/v1', apiKey: SECRET, model: 'mock-mini',
+    permEdit: 'ask', permShell: 'ask', mcp: false, memory: false
+  }), { mode: 0o600 });
+  const { code, out } = await run([], { cwd: work, input: 'write approved.txt\ny\n/exit\n' });
+  srv.close();
+  check('approvals: a y typed before the question appears approves it and says so',
+    code === 0 && fs.existsSync(path.join(work, 'approved.txt')) && /approved once/.test(out) && /running it now/.test(out), out.slice(-260));
+}
+
+// ── the setup wizard: typed answers, cancelling, and a typo ──
+{
+  const { wizard } = await import('../src/wizard.js');
+  const runWizard = async (answers) => {
+    const lines = [];
+    const realLog = console.log;
+    console.log = (...a) => lines.push(a.join(' '));
+    const queue = [...answers];
+    const ask = async () => (queue.length ? queue.shift() : '');
+    try {
+      const prof = await wizard(ask, { save: false });
+      return { prof, out: lines.join('\n') };
+    } catch (err) {
+      return { err, out: lines.join('\n') };
+    } finally {
+      console.log = realLog;
+    }
+  };
+
+  // happy path against a mock provider: base URL, key, then the suggested model
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if ((req.url ?? '').includes('models')) return res.end(JSON.stringify({ data: [{ id: 'mock-mini' }] }));
+    res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' } }] }));
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const url = 'http://127.0.0.1:' + srv.address().port + '/v1';
+  const good = await runWizard([url, 'sk-test', '']);
+  check('wizard: a pasted base URL, a key and Enter give a working profile',
+    good.prof?.baseUrl === url && good.prof?.apiKey === 'sk-test' && good.prof?.model === 'mock-mini', JSON.stringify(good.prof ?? good.err?.message));
+
+  // q cancels from the first question
+  const cancelled = await runWizard(['q']);
+  check('wizard: q cancels the whole setup and says so',
+    /cancelled/i.test(String(cancelled.err?.message ?? '')) && cancelled.err?.aborted === true, String(cancelled.err?.message));
+
+  // a session command typed at a prompt is refused, and the wizard carries on
+  const refused = await runWizard(['/exit', 'q']);
+  srv.close();
+  // if /exit had been taken as an answer, the wizard would have gone on to ask for a key
+  check('wizard: a slash command is refused as an answer, so the next q still cancels',
+    refused.err?.aborted === true && !refused.prof, refused.out.slice(-200) + ' | ' + String(refused.err?.message));
+  const refused2 = await runWizard(['/exit', url, 'sk-2', '']);
+
+  // an answer the failed-test prompt does not understand repeats the choices
+  const confused = await runWizard(['http://127.0.0.1:1/v1', 'sk-3', 'm-1', 'what?', 's']);
+  check('wizard: an unknown answer at the retry prompt re-states the choices',
+    /Pick one: \[r\]etry key/.test(confused.out), confused.out.split('\n').slice(-6).join(' | '));
+}
 // ── regressions found by the second review pass ──
 {
   const { merge } = await import('../src/init.js');
