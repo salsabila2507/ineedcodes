@@ -404,6 +404,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   // While a raw prompt is pending (approval, /model, /resume...) the prompt is
   // printed directly, so echo stays on just for it.
   let askPending = false;
+  let setupActive = false;   // a provider wizard is asking the questions right now
   let rlClosed = false;   // set when readline has closed (EOF) but a task still runs
   // Paste coalescing works on any real terminal (Windows consoles included).
   // Pipes and tests keep the exact line-by-line behavior.
@@ -639,24 +640,52 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
 
   // the /provider add flow: same wizard as first open (bring your own key),
   // saved as a named provider and made active. Returns true when saved.
+  // The setup questions are plain lines in the scrollback. Inside the full-screen
+  // TUI the composer painted over them, so the wizard looked blank: leave the
+  // alt-screen for the duration and come back to a fresh screen afterwards.
+  async function inPlainSetup(fn) {
+    const wasTui = TUI;
+    setupActive = true;
+    if (wasTui) {
+      try { screen.resetRegion(); screen.exit(); } catch {}
+      console.log(dim('  setup runs on the normal screen; the full screen comes back after.'));
+    }
+    try {
+      return await fn();
+    } finally {
+      setupActive = false;
+      if (wasTui) {
+        try {
+          screen.enter();
+          chatLines.length = 0;
+          layout({ clear: true });
+          drawStatus();
+          drawInputBox();
+          scrollRegion();
+        } catch {}
+      }
+    }
+  }
+
   async function addProviderFlow(name) {
     name = String(name ?? '').trim() || (await ask('   provider name (e.g. openai, local): ')).trim();
     if (!name) return false;
     const wasBusy = busy;
     busy = true;
     try {
-      say(dim(`   Setting up provider "${name}"...`));
-      const prof = await wizard(ask, { fromCommand: true, save: false });
-      const next = addProvider(state, name, prof);
-      if (!next) throw new Error('could not save the provider');
-      Object.assign(state, normalize(next));   // addProvider already saved it
-      say(green(`   Provider "${name}" saved and active.`) + T.muted('  ' + state.baseUrl + '  model: ' + state.model));
-      if (TUI) drawStatus();
-      return true;
+      return await inPlainSetup(async () => {
+        say(dim(`   Setting up provider "${name}"...`));
+        const prof = await wizard(ask, { fromCommand: true, save: false });
+        const next = addProvider(state, name, prof);
+        if (!next) throw new Error('could not save the provider');
+        Object.assign(state, normalize(next));   // addProvider already saved it
+        say(green(`   Provider "${name}" saved and active.`) + T.muted('  ' + state.baseUrl + '  model: ' + state.model));
+        return true;
+      });
     } catch {
       say(red('   Setup aborted. Nothing changed.'));
       return false;
-    } finally { busy = wasBusy; }
+    } finally { busy = wasBusy; if (TUI) drawStatus(); }
   }
 
   // recovery [p]: pick another saved provider or add a new one, right where
@@ -1237,6 +1266,8 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     if (!input) return;
     if (busy) {
       if (input === '/stop' || input.startsWith('/stop ') || input === 'stop') { activeRun?.abort(); say(dim('  (stopping...')); return; }
+      // a provider wizard is asking: the line is its answer, never a steer note
+      if (setupActive) { ask.feed(input); return; }
       // "y" typed at an approval that has not been drawn yet used to become a steer
       // note, so the question then saw nothing and denied: keep it for the question
       if (/^(y|ya|yes|n|no|tidak|batal|cancel|a|s|always|semua|save|simpan)$/i.test(input)) {
@@ -1816,7 +1847,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       // saved providers untouched
       busy = true;
       try {
-        const prof = await wizard(ask, { fromCommand: true, save: false });
+        const prof = await inPlainSetup(() => wizard(ask, { fromCommand: true, save: false }));
         const next = addProvider(state, state.provider || 'default', prof);
         if (!next) throw new Error('could not save the provider');
         Object.assign(state, normalize(next));
