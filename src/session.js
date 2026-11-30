@@ -1022,6 +1022,9 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       stopSpinner();
       busy = false;
       activeRun = null;
+      // an answer typed during a task that never asked a question must not
+      // survive to approve something later: only this turn may use it
+      pendingAnswers.length = 0;
       if (!retrying) await afterTask();
     }
   }
