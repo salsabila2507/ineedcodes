@@ -48,7 +48,10 @@ export async function catalogFor(agentId, { cwd = process.cwd(), fresh = false }
   // a slow or hung agent must not hold the model picker open forever, and the
   // connection that lands after the timeout must not survive as an orphan
   const attempt = connect({ command: where.command, args: agent.args, cwd });
-  const timer = new Promise(resolve => setTimeout(() => resolve(null), 8000));
+  // the model list is a nicety: an agent that is slow to answer must not hold
+  // /model for eight seconds, so this probe is shorter than a real turn
+  const probeMs = Number(process.env.INEED_ACP_PROBE_MS) || 3500;
+  const timer = new Promise(resolve => setTimeout(() => resolve(null), probeMs));
   try {
     session = await Promise.race([attempt, timer]);
     if (!session) attempt.then(late => late?.agent?.stop()).catch(() => {});
