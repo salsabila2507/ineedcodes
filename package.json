@@ -16,7 +16,8 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node test/smoke.mjs && node test/pack.mjs"
+    "test": "node test/smoke.mjs && node test/pack.mjs",
+    "fuzz": "node test/fuzz.mjs"
   },
   "author": {
     "name": "0xyas",
