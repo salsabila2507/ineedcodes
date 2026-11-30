@@ -451,6 +451,10 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   const plainSay = lines => {
     lines = safeGlyphs(lines);
     if (closed || rlClosed || !process.stdout.isTTY) return console.log(lines);
+    // a classic console (cmd.exe without VT) cannot move the cursor reliably, and
+    // the repaint below overwrote the lines it had just printed: /help showed one
+    // line out of thirty. Print plainly there and let the prompt redraw itself.
+    if (legacyConsole || process.env.INEED_NO_REPAINT === '1') return console.log(lines);
     const typed = rl.line ?? '';
     if (busy && !typed) return console.log(lines);   // nothing on the input line to protect
     try {
