@@ -405,6 +405,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   // printed directly, so echo stays on just for it.
   let askPending = false;
   let setupActive = false;   // a provider wizard is asking the questions right now
+  let paintingComposer = false;   // guards the one repaint after a height change
   let rlClosed = false;   // set when readline has closed (EOF) but a task still runs
   // Paste coalescing works on any real terminal (Windows consoles included).
   // Pipes and tests keep the exact line-by-line behavior.
@@ -2215,7 +2216,17 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     // the box must keep at least its frame: a computed height of 0 or 1 left a
     // terminal with an empty gap where the field should be
     const want = Math.max(3, composerRowsFor(text, width, cols));
-    if (want !== composerRows) { composerRows = want; layout({ clear: false }); return; }
+    if (want !== composerRows) {
+      composerRows = want;
+      layout({ clear: false });
+      // the new geometry wiped the box, and nothing else repaints it while the
+      // session is idle: deleting the last character left an empty gap
+      if (!paintingComposer) {
+        paintingComposer = true;
+        try { drawInputBox(); } finally { paintingComposer = false; }
+      }
+      return;
+    }
     const textRows = Math.max(1, composerRows - 2);
     const lines = wrapPlain(text, width).slice(-textRows);
     let buf = '';
@@ -2235,6 +2246,12 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       row(r, rail + '  ' + marker + body);
     }
     row(composerTop + 1 + textRows, rail);                         // bottom pad
+    // INEED_TUI_DEBUG=1: say what the box thinks it has, on the status row, so a
+    // report about a missing field can carry facts instead of a photo
+    if (process.env.INEED_TUI_DEBUG && statusRow) {
+      const dbg = 'box top=' + composerTop + ' rows=' + composerRows + ' text=' + JSON.stringify(String(text).slice(0, 20));
+      process.stdout.write(ansiTrunc('\x1b[' + statusRow + ';1H\x1b[2K' + dbg, cols - 1));
+    }
     process.stdout.write(buf);
   }
 
