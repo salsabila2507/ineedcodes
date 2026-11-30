@@ -2212,9 +2212,11 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     // a staged paste wins the box in both states: it is the next message
     const text = stagedPaste || (busy ? typedAhead : (rl.line ?? ''));
     const width = Math.max(10, cols - 7);          // rail + 2 pad + '> ' + cursor margin
-    const want = composerRowsFor(text, width, cols);
+    // the box must keep at least its frame: a computed height of 0 or 1 left a
+    // terminal with an empty gap where the field should be
+    const want = Math.max(3, composerRowsFor(text, width, cols));
     if (want !== composerRows) { composerRows = want; layout({ clear: false }); return; }
-    const textRows = composerRows - 2;
+    const textRows = Math.max(1, composerRows - 2);
     const lines = wrapPlain(text, width).slice(-textRows);
     let buf = '';
     const row = (r, content) => {
