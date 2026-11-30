@@ -2245,7 +2245,15 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       const body = (i === 0 && !text) ? fgOn('muted') + 'Ask iNeedCodes to do anything' + fgOff() : line;
       row(r, rail + '  ' + marker + body);
     }
-    row(composerTop + 1 + textRows, rail);                         // bottom pad
+    // Bottom pad carries the few facts a person needs while composing, on the
+    // right and dim: where am I, is memory on, how much will it ask. Three at
+    // most, and dropped one by one when the terminal is narrow.
+    const bits = [shortPath(process.cwd())];
+    if (cols >= 64) bits.push(state.memory ? 'icm on' : 'icm off');
+    if (cols >= 84) bits.push(state.permEdit === 'allow' && state.permShell === 'allow' ? 'perm auto' : 'perm ask');
+    const hint = bits.join(' · ');
+    const pad = Math.max(0, cols - 2 - visLen(rail) - 1 - visLen(hint));
+    row(composerTop + 1 + textRows, rail + ' '.repeat(pad) + fgOn('muted') + hint + fgOff() + ' ');
     // INEED_TUI_DEBUG=1: say what the box thinks it has, on the status row, so a
     // report about a missing field can carry facts instead of a photo
     if (process.env.INEED_TUI_DEBUG && statusRow) {
