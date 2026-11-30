@@ -1208,6 +1208,79 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   server.close();
 }
 
+// ── the audit-C findings, each one a test ──
+{
+  const { merge } = await import('../src/init.js');
+  const tricky = 'Use sed s/x/y/ and $& carefully, $1 too';
+  const fresh = '# AGENTS.md\n\n<!-- ineed:init begin -->\nAdd project-specific rules below.\n<!-- ineed:init end -->\n';
+  const before = fresh + '\n' + tricky + '\n';
+  const merged = merge(before, fresh);
+  check('init: a note containing $& survives the merge unchanged',
+    merged.includes(tricky) && (merged.match(/## Project|AGENTS.md/g) || []).length >= 1, merged.slice(-200));
+}
+{
+  // a session file is written through a temp file, so a crash cannot tear it
+  const { saveSession, loadSession } = await import('../src/sessions.js');
+  const id = saveSession({ cwd: TMP, model: 'm', history: [{ role: 'user', content: 'hello' }] });
+  const sdir = path.join(TMP, '.ineedcodes', 'sessions');
+  const left = fs.existsSync(sdir) ? fs.readdirSync(sdir).filter(f => f.includes('.tmp-')) : [];
+  check('sessions: saving leaves no temp file and reloads cleanly',
+    left.length === 0 && loadSession(id)?.history?.[0]?.content === 'hello', JSON.stringify(left));
+}
+{
+  const { runProcTool } = await import('../src/processes.js');
+  const ok = runProcTool('process_start', { name: 'envpref' + Date.now(), command: 'FOO=1 node -e "0"' }, TMP);
+  check('processes: an env assignment before the command is not treated as the command',
+    !/not installed/.test(ok.output), ok.output.slice(0, 120));
+}
+// ── the third audit's findings, each one a test ──
+{
+  const { isPrivateHost, fetchUrl } = await import('../src/web.js');
+  check('web: loopback aliases are refused, not just 127.0.0.1',
+    isPrivateHost('localhost.') && isPrivateHost('[::ffff:127.0.0.1]') && isPrivateHost('[::ffff:7f00:1]')
+      && isPrivateHost('2130706433') && !isPrivateHost('example.com'),
+    ['localhost.', '::ffff:127.0.0.1', '2130706433'].map(h => h + '=' + isPrivateHost(h)).join(' '));
+  const alias = await fetchUrl('http://localhost.:9/');
+  check('web: fetch_url refuses a loopback alias with the trailing dot', /Refused/.test(alias.output), alias.output.slice(0, 80));
+}
+
+{
+  const { runTool, isDestructive } = await import('../src/tools.js');
+  const dir = fs.mkdtempSync(path.join(TMP, 'audit3-'));
+  fs.writeFileSync(path.join(dir, 'a.md'), 'hello there foo bar baz');
+  const refused = runTool('edit_file', { path: 'a.md', search: 'foo' }, dir);
+  check('tools: edit_file without a replace string refuses instead of deleting',
+    /needs a "replace"/.test(refused.output) && fs.readFileSync(path.join(dir, 'a.md'), 'utf8') === 'hello there foo bar baz', refused.output);
+  const deleted = runTool('edit_file', { path: 'a.md', search: 'foo ', replace: '' }, dir);
+  check('tools: edit_file with an empty replace still deletes on purpose',
+    /Edited/.test(deleted.output) && fs.readFileSync(path.join(dir, 'a.md'), 'utf8') === 'hello there bar baz');
+  fs.writeFileSync(path.join(dir, 'big.txt'), 'x'.repeat(70_000));
+  check('tools: a truncated read says so', /truncated: showing 60000 of 70000/.test(runTool('read_file', { path: 'big.txt' }, dir).output));
+  check('tools: a quoted dangerous command is allowed, a real one is not',
+    !isDestructive('grep -rn "rm -rf" src/') && !isDestructive('git commit -m "never run rm -rf /"') && isDestructive('rm -rf /'));
+}
+
+{
+  const { applyRules } = await import('../src/humanize.js');
+  check('humanize: a markdown hard break keeps its two spaces',
+    applyRules('one.  \ntwo.  \n') === 'one.  \ntwo.  \n' && applyRules('a    b') === 'a b', JSON.stringify(applyRules('one.  \ntwo.  \n')));
+}
+
+{
+  // a stream that just stops has not finished the answer
+  const { chat } = await import('../src/provider.js');
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"half a sentence"}}]}\n\n');
+    res.end();
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const msg = await chat({ baseUrl: 'http://127.0.0.1:' + srv.address().port + '/v1', apiKey: 'k', model: 'm', stream: true }, [{ role: 'user', content: 'hi' }], [], null, null, null);
+  srv.close();
+  check('provider: a stream that ends without finish_reason or [DONE] is marked incomplete',
+    msg?._truncated === true && msg.content === 'half a sentence', JSON.stringify(msg).slice(0, 160));
+}
+
 // ── no provider left: a clear message, not a retry storm ──
 {
   const T2 = fs.mkdtempSync(path.join(TMP, 'noprov-'));

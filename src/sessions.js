@@ -21,8 +21,15 @@ export function saveSession(data) {
   const known = validId(data.id);
   let id = known ? data.id : newSessionId();
   const body = JSON.stringify({ ...data, id, time: Date.now() }, null, 2);
+  const write = (file, payload, flag = 'w') => {
+    // a torn write leaves invalid JSON, and the next /resume would find nothing:
+    // write a temporary file and rename it into place
+    const tmp = file + '.tmp-' + process.pid;
+    fs.writeFileSync(tmp, payload, { flag: flag === 'wx' ? 'wx' : 'w', mode: 0o600 });
+    fs.renameSync(tmp, file);
+  };
   if (known) {
-    fs.writeFileSync(path.join(DIR, id + '.json'), body, { mode: 0o600 });
+    write(path.join(DIR, id + '.json'), body);
     return id;
   }
   // existsSync then write is a race: two sessions saving in the same instant picked
@@ -30,10 +37,17 @@ export function saveSession(data) {
   const base = id;
   for (let n = 1; n < 100; n++) {
     const candidate = n === 1 ? base : `${base}-${n}`;
+    const target = path.join(DIR, candidate + '.json');
+    const tmp = target + '.tmp-' + process.pid;
     try {
-      fs.writeFileSync(path.join(DIR, candidate + '.json'), JSON.stringify({ ...data, id: candidate, time: Date.now() }, null, 2), { flag: 'wx', mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify({ ...data, id: candidate, time: Date.now() }, null, 2), { mode: 0o600 });
+      // link, not rename: link fails when the target exists, so the collision check
+      // still works, and the file appears complete or not at all
+      fs.linkSync(tmp, target);
+      fs.unlinkSync(tmp);
       return candidate;
     } catch (err) {
+      try { fs.unlinkSync(tmp); } catch {}
       if (err?.code !== 'EEXIST') throw err;
     }
   }

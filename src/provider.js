@@ -345,6 +345,8 @@ async function readStream(res, onDelta, signal) {
   let role = 'assistant';
   let streamError = null;
   let truncated = false;
+  let sawFinish = false;   // did the agent say why it stopped?
+  let sawDone = false;
   let stalled = false;
   let stall = null;
   // a gateway that sends keepalive deltas forever would never hit the stall timer,
@@ -367,7 +369,7 @@ async function readStream(res, onDelta, signal) {
       const trimmed = line.trim();
       if (!trimmed.startsWith('data:')) return;
       const payload = trimmed.slice(5).trim();
-      if (payload === '[DONE]') return;
+      if (payload === '[DONE]') { sawDone = true; return; }
       let ev;
       try { ev = JSON.parse(payload); } catch { return; }
       // providers report mid-generation failures inside the stream: reading that
@@ -380,6 +382,7 @@ async function readStream(res, onDelta, signal) {
       }
       if (ev.usage) usage = ev.usage;
       const finished = ev.choices?.[0]?.finish_reason;
+      if (finished) sawFinish = true;
       if (finished === 'length' || finished === 'max_tokens') truncated = true;
       const d = ev.choices?.[0]?.delta;
       if (!d) return;
@@ -398,7 +401,9 @@ async function readStream(res, onDelta, signal) {
       if (done) break;
       armStall();
       const text = decoder.decode(value, { stream: true });
-      raw = (raw + text).slice(0, 400_000);   // the fallback below needs the whole body
+      // the fallback below parses the whole body as one JSON value, so the cap has
+      // to be far above any realistic reply (a big write_file call included)
+      raw = (raw + text).slice(0, 8_000_000);
       buffer += text;
       let idx;
       while ((idx = buffer.indexOf('\n')) >= 0) {
@@ -434,6 +439,9 @@ async function readStream(res, onDelta, signal) {
   // the answer is real but cut off by the output limit: the loop must not treat
   // a truncated sentence as the finished work
   if (truncated) msg._truncated = true;
+  // a stream that ends without finish_reason and without [DONE] was cut off by the
+  // connection, not finished by the model: say so rather than accept half a reply
+  if (!sawFinish && !sawDone && content) msg._truncated = true;
   if (usage) msg._usage = { input: usage.prompt_tokens ?? 0, output: usage.completion_tokens ?? 0 };
   // a stream that produced neither text nor a tool call is not a usable answer
   if (!content && !toolCalls.size) {

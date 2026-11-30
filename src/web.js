@@ -27,8 +27,26 @@ const PRIVATE = [
   /^172\.(1[6-9]|2\d|3[01])\./, /^::1$/, /^fc[0-9a-f]{2}:/i, /^fe80:/i, /^\[?::1\]?$/
 ];
 export function isPrivateHost(hostname) {
-  const host = String(hostname ?? '').replace(/^\[|\]$/g, '').toLowerCase();
+  let host = String(hostname ?? '').replace(/^\[|\]$/g, '').toLowerCase();
+  // "localhost." and "example.com." are the same host: the root label is optional
+  host = host.replace(/\.+$/, '');
   if (!host) return true;
+  // an IPv4 address written as IPv6: ::ffff:127.0.0.1 or ::ffff:7f00:1
+  const dotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host);
+  if (dotted) host = dotted[1];
+  const packed = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (packed) {
+    const hi = parseInt(packed[1], 16);
+    const lo = parseInt(packed[2], 16);
+    host = [(hi >> 8) & 255, hi & 255, (lo >> 8) & 255, lo & 255].join('.');
+  }
+  // a bare number is a valid IPv4 in decimal (2130706433 is 127.0.0.1)
+  if (/^\d+$/.test(host)) {
+    const n = Number(host);
+    if (Number.isFinite(n) && n >= 0 && n <= 0xffffffff) {
+      host = [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
+    }
+  }
   if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
   return PRIVATE.some(re => re.test(host));
 }
@@ -143,7 +161,9 @@ export async function webSearch(cfg, query, signal) {
     return { output: 'Search unavailable: no search provider configured. Set "searchUrl" in ~/.ineedcodes/config.json (a URL template containing {query}). Web page reading via fetch_url still works.' };
   }
   const url = String(cfg.searchUrl).replace('{query}', encodeURIComponent(String(query).slice(0, 300)));
-  const r = await fetchUrl(url, signal);
+  // a search engine on this machine (SearXNG) is refused by the private-address
+  // guard unless the person allowed local fetches, which fetch_url already honours
+  const r = await fetchUrl(url, signal, { allowLocal: cfg?.netLocal === true });
   if (r.output.startsWith('Error:')) return { output: `Error: web_search: ${r.output}` };
   return { output: markUntrusted('web search results', `web search for "${query}":\n${r.output.slice(0, 8_000)}`) };
 }

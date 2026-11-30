@@ -655,7 +655,12 @@ if (args.length > 0 && !['--reset', '--resume', '-r'].includes(args[0])) {
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--child', ...args], { stdio: 'inherit' });
   // Ctrl+C in the parent reaches the worker too, so the task can report what it
   // managed to do instead of both processes dying mid-write
-  process.on('SIGINT', () => { try { child.kill('SIGINT'); } catch {} });
+  process.on('SIGINT', () => {
+    // on Windows the console already delivers Ctrl+C to the child, and
+    // kill('SIGINT') would end it at once, before it prints what got done
+    if (process.platform === 'win32') return;
+    try { child.kill('SIGINT'); } catch {}
+  });
   process.on('SIGTERM', () => { try { child.kill('SIGTERM'); } catch {} });
   child.on('exit', code => process.exit(code ?? 1));
 } else {

@@ -685,6 +685,9 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       });
     } catch {
       say(red('   Setup aborted. Nothing changed.'));
+      // a hidden key typed at a cancelled question stays in rl.line otherwise, and
+      // the next Enter sends it as a task
+      clearQuestionLine();
       return false;
     } finally { busy = wasBusy; if (TUI) drawStatus(); }
   }
@@ -919,6 +922,11 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     let retrying = false;   // the retry's own finally owns the cleanup then
     try {
       const route = acpRoute(state.model);
+      // an agent brings its own tools, and plan mode cannot see them: refuse here
+      if (route && mode === 'plan') {
+        say(yellow('  plan mode is read only.') + T.muted('  Switch to build mode with /build, or pick a provider model with /model.'));
+        return;
+      }
       if (route) activeRun = new AbortController();
       const res = route
         ? await acpTurn({ model: state.model, text: input, cwd: process.cwd(), hooks, signal: activeRun?.signal, history })
@@ -1228,7 +1236,8 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       say(red('  No theme named ' + t + '.'));
     },
     '/clear': async () => {
-      resetAgents();   // an agent that remembers the old conversation must go too
+      resetAgents();
+      pendingAnswers.length = 0;   // an agent that remembers the old conversation must go too
       history = [];
       chatLines.length = 0;   // what is on screen is part of the conversation
       resetStream();
@@ -1598,9 +1607,14 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       // the answer a way out: OSC 52 to the system clipboard, and a file always
       const arg = input.split(/\s+/)[1] ?? '';
       const all = arg === 'all';
+      const transcript = () => {
+        // the TUI keeps the screen buffer; a plain session only has the history
+        if (TUI && chatLines.length) return chatLines.map(l => plain(l)).join('\n');
+        return history.map(m => (m.role === 'user' ? '> ' : '') + String(m.content ?? '')).join('\n\n');
+      };
       const body = all
-        ? chatLines.map(l => plain(l)).join('\n').trim()
-        : (lastAnswer || chatLines.slice(-20).map(l => plain(l)).join('\n')).trim();
+        ? transcript().trim()
+        : (lastAnswer || chatLines.slice(-20).map(l => plain(l)).join('\n') || transcript().trim()).trim();
       if (!body) { say(dim('  nothing to copy yet.')); return afterTask(); }
       // beside the config, so a custom INEED_CONFIG_DIR keeps test runs separate
       const file = path.join(process.env.INEED_CONFIG_DIR || path.join(os.homedir(), '.ineedcodes'), 'last-copy.txt');
@@ -1623,7 +1637,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     if (input === '/mouse') {
       Object.assign(state, normalize({ ...state, mouse: !state.mouse }));
       try { saveConfig(state); } catch {}
-      screen.mouse(state.mouse);
+      if (TUI) screen.mouse(state.mouse);
       say(dim(state.mouse
         ? '  mouse capture on: wheel scrolls, but the terminal cannot select text (use /copy)'
         : '  mouse capture off: select and copy with the terminal as usual'));
@@ -1709,9 +1723,18 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         say((res.aborted ? yellow('  ■ Stopped') : green('  ⚡ Boost task done')) + dim(` in ${b.branch}`));
         const c = boost.commitBoost(b.dir, 'boost: ' + objective.slice(0, 80));
         if (c && c.empty && c.ignored?.length) {
+          // keeping it means keeping it: this used to fall through to the cleanup
+          // below and delete the very files the message had just named
           say(yellow('  only ignored files changed: ' + c.ignored.slice(0, 5).join(', '))
             + T.muted('  keeping the worktree at ' + b.dir));
-        } else if (c && c.empty) say(T.muted('  nothing changed, no commit made'));
+          return;
+        }
+        if (c && c.empty) {
+          say(T.muted('  nothing changed, no commit made'));
+          boost.cleanupBoost(process.cwd(), b.dir, b.branch);
+          lastBoost = null;
+          return;
+        }
         if (!c.ok) {
           say(red('  boost commit failed: ' + (c.error || 'unknown')));
           say(dim('Worktree kept: ' + b.dir + ' (' + b.branch + '). Commit there by hand, or /boost cancel removes it.'));
@@ -1735,10 +1758,6 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
           } else {
             say(dim('Worktree kept: ' + b.dir + ' (' + b.branch + '). /boost cancel removes it.'));
           }
-        } else {
-          say(dim('No committed file changes came out of the boost run; its worktree is kept.'));
-          boost.cleanupBoost(process.cwd(), b.dir, b.branch);
-          lastBoost = null;
         }
       } catch (err) {
         say(red('  ✗ boost failed: ' + err.message));
@@ -1788,6 +1807,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     }
     if (input === '/new') {
       resetAgents();
+      pendingAnswers.length = 0;
       let code = null;
       if (history.length) {
         try { code = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, history }); } catch {}
@@ -1802,6 +1822,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     }
     if (input === '/resume' || input.startsWith('/resume ')) {
       resetAgents();
+      pendingAnswers.length = 0;
       const codeArg = input === '/resume' ? '' : input.slice(8).trim();
       busy = true;
       const list = listSessions();
@@ -2217,7 +2238,20 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   // prompt marker, input blended straight onto a subtle panel background.
   // No top/right/bottom border, no nested input box, no rounded corners, no pill.
   function drawInputBox() {
-    if (!composerTop) return;
+    // re-entry guard for BOTH directions: layout() repaints this box and this box
+    // asks layout() when its height changes, which used to recurse until the stack
+    // died on a pasted line of three or more rows
+    if (!composerTop || paintingComposer) return;
+    if (setupActive) return;   // the wizard owns the plain screen while it runs
+    paintingComposer = true;
+    try {
+      paintComposer();
+    } finally {
+      paintingComposer = false;
+    }
+  }
+
+  function paintComposer() {
     const cols = process.stdout.columns || 80;
     // a staged paste wins the box in both states: it is the next message
     const text = stagedPaste || (busy ? typedAhead : (rl.line ?? ''));
@@ -2227,14 +2261,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     const want = Math.max(3, composerRowsFor(text, width, cols));
     if (want !== composerRows) {
       composerRows = want;
-      layout({ clear: false });
-      // the new geometry wiped the box, and nothing else repaints it while the
-      // session is idle: deleting the last character left an empty gap
-      if (!paintingComposer) {
-        paintingComposer = true;
-        try { drawInputBox(); } finally { paintingComposer = false; }
-      }
-      return;
+      layout({ clear: false });   // repositions the region; the paint below uses it
     }
     const textRows = Math.max(1, composerRows - 2);
     const lines = wrapPlain(text, width).slice(-textRows);

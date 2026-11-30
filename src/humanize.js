@@ -41,12 +41,16 @@ const RULES = [
   [/!{2,}/g, '!']
 ];
 
-function applyRules(text) {
+export function applyRules(text) {
   let out = text;
   for (const [re, to] of RULES) out = out.replace(re, to);
-  out = out.replace(/(\S)[ \t]{2,}/g, '$1 ');
+  // collapse runs of spaces between words, but never the two spaces before a
+  // newline: those are a markdown line break, not sloppy typing
+  out = out.replace(/(\S)[ \t]{2,}(?=[^\s])/g, '$1 ');
   out = out.replace(/ +([.,!?])/g, '$1');
-  out = out.replace(/ \n/g, '\n');
+  // a space before a newline used to be stripped, which turned a markdown hard
+  // break (two spaces) into a soft wrap; leave the line ending alone
+  out = out.replace(/ {3,}\n/g, '\n');
   return out;
 }
 

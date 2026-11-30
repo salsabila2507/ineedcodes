@@ -145,10 +145,15 @@ export function merge(existing, fresh) {
   const BEGIN = '<!-- ineed:init begin -->';
   const END = '<!-- ineed:init end -->';
   const DEFAULT_NOTES = 'Add project-specific rules below (style, gotchas, commands).';
-  const put = notes => fresh.replace(
-    /<!-- ineed:init begin -->[\s\S]*?<!-- ineed:init end -->/,
-    BEGIN + '\n' + (notes || DEFAULT_NOTES) + '\n' + END
-  );
+  // split/join, not String.replace: a note containing $& or $n was spliced into the
+  // document as if it were a replacement pattern
+  const block = notes => BEGIN + '\n' + (notes || DEFAULT_NOTES) + '\n' + END;
+  const put = notes => {
+    const head = fresh.indexOf(BEGIN);
+    const tail = fresh.indexOf(END, head === -1 ? 0 : head);
+    if (head === -1 || tail === -1) return fresh;
+    return fresh.slice(0, head) + block(notes) + fresh.slice(tail + END.length);
+  };
   const b = existing.indexOf(BEGIN);
   const e = existing.indexOf(END);
   if (b !== -1 && e > b) {

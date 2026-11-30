@@ -4,6 +4,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { quietGitEnv } from './tools.js';
 import * as fs from 'node:fs';
+import * as crypto from 'node:crypto';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { isDestructive } from './tools.js';
@@ -111,7 +112,9 @@ export function runProcTool(name, input, cwd = process.cwd()) {
     if (!fs.existsSync(cwd)) return { output: 'Error: that folder does not exist: ' + cwd };
     // a plain first word is checkable now, so a typo is an error instead of a
     // process that dies a moment after it was called started
-    const first = command.trim().split(/\s+/)[0];
+    // PORT=3000 npm start is a valid command: skip the assignments in front of it
+    const words = command.trim().split(/\s+/).filter(w => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
+    const first = words[0] ?? '';
     if (first && !/[$`|&;<>()*?[\]{}]/.test(first)) {
       const probe = spawnSync(process.platform === 'win32' ? 'where' : 'which', [first], { encoding: 'utf8' });
       if (probe.status !== 0) return { output: `Error: "${first}" is not installed here (command not found).` };
@@ -120,7 +123,10 @@ export function runProcTool(name, input, cwd = process.cwd()) {
       return { output: `Error: "${n}" is already running (pid ${registry.get(n).child.pid}). Stop it first.` };
     }
     fs.mkdirSync(LOG_DIR, { recursive: true });
-    const logPath = path.join(LOG_DIR, n + '.log');
+    // keyed by folder too: two projects both running "dev" used to write, and
+    // truncate, the same file in the machine-wide temp folder
+    const tag = crypto.createHash('sha1').update(String(cwd)).digest('hex').slice(0, 8);
+    const logPath = path.join(LOG_DIR, tag + '-' + n + '.log');
     // each start gets a clean log: mixing runs made process_output show the old one
     const out = fs.openSync(logPath, 'w');
     let child;

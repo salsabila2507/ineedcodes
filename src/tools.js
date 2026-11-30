@@ -240,7 +240,10 @@ export function runTool(name, input, cwd) {
       if (isSecret(abs)) return { output: 'Refused: that looks like a secret file, and secrets never enter the model context.' };
       const st = fs.statSync(abs);
       if (st.isDirectory()) return { output: 'Error: that is a directory, use list_files.' };
-      return { output: fs.readFileSync(abs, 'utf8').slice(0, 60_000) };
+      const text = fs.readFileSync(abs, 'utf8');
+      if (text.length <= 60_000) return { output: text };
+      // the model has to know the tail is missing, or it rewrites the file without it
+      return { output: text.slice(0, 60_000) + `\n\n[truncated: showing 60000 of ${text.length} characters. Use read_file_range for the rest.]` };
     }
     if (name === 'search_text') {
       const pattern = String(input.pattern ?? '');
@@ -253,7 +256,9 @@ export function runTool(name, input, cwd) {
         try {
           // one flag at a time: /re/i used to become "ii" and throw, which made
           // every case-insensitive pattern fall back to a literal search
-          const flags = new Set(asRegex[2].replace(/g/g, '').split(''));
+          // g and y both carry state across calls: y made every line after the first
+          // miss, since lastIndex never resets on a fresh string
+          const flags = new Set(asRegex[2].replace(/[gy]/g, '').split(''));
           flags.add('i');
           const re = new RegExp(asRegex[1], [...flags].join(''));
           test = line => re.test(line);
@@ -299,8 +304,13 @@ export function runTool(name, input, cwd) {
     if (name === 'edit_file') {
       if (isSecret(abs)) return { output: 'Refused: that looks like a secret file.' };
       const search = String(input.search ?? '');
-      const replace = String(input.replace ?? '');
       if (!search) return { output: 'Error: empty search string.' };
+      // a missing "replace" used to mean "delete the match": a model that forgot the
+      // field silently removed code. An intentional deletion sends an empty string.
+      if (typeof input.replace !== 'string') {
+        return { output: 'Error: edit_file needs a "replace" string (use "" to delete). Nothing was changed.' };
+      }
+      const replace = input.replace;
       const src = fs.readFileSync(abs, 'utf8');
       const count = src.split(search).length - 1;
       if (count === 0) return { output: 'Error: search string not found in file.' };
@@ -389,7 +399,12 @@ export function isReadOnlyTool(name) {
 }
 
 export function isDestructive(command) {
-  return DESTRUCTIVE.some(re => re.test(command));
+  // strip quoted text first: `grep -rn "rm -rf" src/` and a commit message that
+  // mentions a dangerous command are not dangerous
+  const bare = String(command)
+    .replace(/"(?:[^"\\]|\\.)*"/g, '""')
+    .replace(/'(?:[^'\\]|\\.)*'/g, "''");
+  return DESTRUCTIVE.some(re => re.test(bare));
 }
 
 

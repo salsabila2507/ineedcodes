@@ -135,11 +135,24 @@ function applyEnv(cfg, field, value) {
 }
 
 let brokenKept = false;   // the corrupt-config backup happens once per process
+let unreadable = false;   // the config exists but this user cannot read it
 
 export function loadConfig() {
   let raw = null;
   let text = null;
-  try { text = fs.readFileSync(CONFIG_FILE, 'utf8'); } catch {}
+  try {
+    text = fs.readFileSync(CONFIG_FILE, 'utf8');
+  } catch (err) {
+    // the file is there but this user cannot read it (a sudo run left it root-owned):
+    // starting setup over it would replace providers and keys with a fresh file
+    if (err?.code && err.code !== 'ENOENT') {
+      try {
+        process.emitWarning('ineed: cannot read ' + CONFIG_FILE + ' (' + err.code + '). Fix its permissions; setup will not overwrite it.');
+      } catch {}
+      unreadable = true;
+      return null;
+    }
+  }
   if (text !== null) {
     try { raw = JSON.parse(text); } catch {
       // the file is there but unreadable: keep a copy, so the providers and keys it
@@ -175,6 +188,9 @@ export function loadConfig() {
 }
 
 export function saveConfig(c) {
+  if (unreadable) {
+    throw new Error('refusing to overwrite ' + CONFIG_FILE + ' because it could not be read in this run');
+  }
   fs.mkdirSync(CONFIG_DIR, { recursive: true });
   const clean = normalize(c);
   const onDisk = { ...c };
