@@ -1409,14 +1409,20 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         await switchToProvider(pick);
       };
       if (!arg) {
-        say(T.muted('  ── providers ──'));
+        // a provider list that shouts the model reads like the model list, so the
+        // name leads here and the model is only a dim suffix
+        const host = url => String(url ?? '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+        say(T.muted('  providers') + (state.provider ? T.muted('   active: ') + T.text(state.provider) : ''));
         if (!names.length) say(yellow('  no providers saved') + T.muted('  · add one: /provider add'));
+        const width = Math.max(...names.map(n => n.length), 8);
         names.forEach((n, i) => {
           const p = state.providers[n];
-          say('  ' + (n === state.provider ? T.success('* ') : '  ') + T.muted(String(i + 1) + '. ') + T.text(n)
-            + T.muted('  ' + p.baseUrl + '  model: ' + (p.model || '(none)')));
+          say('  ' + (n === state.provider ? T.success('* ') : '  ') + T.muted(String(i + 1) + '. ')
+            + bold(n.padEnd(width)) + '  ' + T.muted(host(p.baseUrl))
+            + T.muted('   ' + (p.model || '(no model)')));
         });
-        say(T.muted('  pick: /provider <number>  · add: /provider add  · remove: /provider remove <name>'));
+        say(T.muted('  switch: /provider <number>  · add: /provider add  · remove: /provider remove <name>'));
+        say(T.muted('  looking for a model instead? that is ') + T.text('/model'));
         return;
       }
       const parts = arg.split(/\s+/);
