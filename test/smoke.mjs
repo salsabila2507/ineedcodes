@@ -1208,6 +1208,29 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   server.close();
 }
 
+// ── no provider left: a clear message, not a retry storm ──
+{
+  const T2 = fs.mkdtempSync(path.join(TMP, 'noprov-'));
+  const cfgDir = path.join(T2, 'cfg');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.writeFileSync(path.join(cfgDir, 'config.json'), JSON.stringify({ providers: {}, provider: '', baseUrl: '', apiKey: '', model: '' }));
+  const started = Date.now();
+  const { out } = await new Promise(resolve => {
+    const child = spawn(process.execPath, [CLI], {
+      cwd: T2, env: { ...process.env, HOME: T2, INEED_CONFIG_DIR: cfgDir, NO_COLOR: '1', INEED_NO_MEMORY: '1' }
+    });
+    let out = '';
+    child.stdout.on('data', c => out += c);
+    child.stderr.on('data', c => out += c);
+    child.stdin.end('do it\n/exit\n');
+    const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 20_000);
+    child.on('close', () => { clearTimeout(t); resolve({ out }); });
+  });
+  check('provider: with no provider saved, the run says so at once instead of retrying',
+    Date.now() - started < 5000 && /No provider is configured|Choice \(Enter/.test(out), (Date.now() - started) + 'ms ' + out.slice(-140));
+  fs.rmSync(T2, { recursive: true, force: true });
+}
+
 // ── an approval answer typed ahead of the question still answers it ──
 {
   let toolTurn = 0;

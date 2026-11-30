@@ -209,7 +209,16 @@ export function sanitizeMessages(messages) {
 // opts.maxTokens caps the reply (the setup test only needs a word or two);
 // opts.attempts lowers the transient-retry count (the setup test fails fast
 // instead of backing off for ~20s on a dead address)
+// errors a retry cannot fix: the configuration has to change first
+export class ConfigError extends Error {
+  constructor(message) { super(message); this.name = 'ConfigError'; this.noRetry = true; }
+}
+
 export async function chat(cfg, messages, tools, signal, onDelta, onNote, opts = {}) {
+  // removing the last provider left baseUrl empty, and the request then retried a
+  // URL built from nothing for twenty seconds instead of saying what was wrong
+  if (!cfg?.baseUrl) throw new ConfigError('No provider is configured. Add one with /provider add.');
+  if (!cfg?.model) throw new ConfigError('No model is set. Pick one with /model.');
   await warmAlias(cfg, signal);
   const body = { model: realModelId(cfg), messages: sanitizeMessages(messages), temperature: 0.2 };
   if (opts.maxTokens) body.max_tokens = opts.maxTokens;

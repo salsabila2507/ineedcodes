@@ -986,7 +986,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       if (err.partial?.changed?.length) say('  ' + T.muted('look at those files before re-running: a half-finished edit may be there'));
       // model/connection trouble: offer the fix right here instead of making the
       // user remember /model (bounded retries so it can never loop forever)
-      const recoverable = !err?.stopped
+      const recoverable = !err?.stopped && !err?.noRetry
         && retries < 5
         && /HTTP \d{3}|model|timed out|cannot reach|fetch failed|ECONN|ENOTFOUND|network|401|403|404|429|5\d\d/i.test(String(err?.message ?? ''));
       if (recoverable) {
@@ -1265,7 +1265,12 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   async function handleInner(input) {
     if (!input) return;
     if (busy) {
-      if (input === '/stop' || input.startsWith('/stop ') || input === 'stop') { activeRun?.abort(); say(dim('  (stopping...')); return; }
+      if (input === '/stop' || input.startsWith('/stop ') || input === 'stop') {
+      if (!activeRun) { say(dim('  nothing is running right now.')); return afterTask(); }
+      activeRun.abort();
+      say(dim('  (stopping...'));
+      return;
+    }
       // a provider wizard is asking: the line is its answer, never a steer note
       if (setupActive) { ask.feed(input); return; }
       // "y" typed at an approval that has not been drawn yet used to become a steer
@@ -1907,6 +1912,8 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       say(yellow(hint));
       return afterTask();
     }
+    // /stop with nothing running is not an unknown command
+    if (input === '/stop' || input === 'stop') { say(dim('  nothing is running right now.')); return afterTask(); }
     // a slash command that matched nothing is a typo, not a task: sending it to the
     // model costs money and can end in a tool call the user never asked for
     if (input.startsWith('/') && !input.includes(' ')) {
