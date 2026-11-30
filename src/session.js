@@ -1324,6 +1324,16 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       if (setting === 'depth' && ['short', 'normal', 'deep'].includes(value)) { Object.assign(state, normalize({ ...state, explain: value })); persist(); say(green('  depth: ' + value)); return; }
       if (setting === 'memory' && ['on', 'off'].includes(value)) { Object.assign(state, normalize({ ...state, memory: value === 'on' })); saveConfig(state); say(green('  memory: ' + value)); return; }
       if (setting === 'humanizer' && ['on', 'off'].includes(value)) { Object.assign(state, normalize({ ...state, humanize: value === 'on' })); saveConfig(state); say(green('  humanizer: ' + value)); return; }
+      if (setting === 'theme') {
+        const want = String(value ?? '').toLowerCase();
+        if (!themeNames().includes(want)) { say(red('  No theme named ' + (want || '(empty)') + '.') + dim('  themes: ' + themeNames().join(', '))); return; }
+        setTheme(want);
+        Object.assign(state, normalize({ ...state, theme: want }));
+        persist();
+        say(green('  theme: ' + want));
+        if (TUI) { layout({ clear: true }); drawStatus(); }
+        return;
+      }
       if (setting === 'net' && ['allow', 'ask'].includes(value)) { Object.assign(state, normalize({ ...state, permNet: value })); persist(); say(green('  net perm: ' + value)); return; }
       if (setting === 'edit' && ['allow', 'ask'].includes(value)) { Object.assign(state, normalize({ ...state, permEdit: value })); persist(); say(green('  edit perm: ' + value)); return; }
       if (setting === 'shell' && ['allow', 'ask'].includes(value)) { Object.assign(state, normalize({ ...state, permShell: value })); persist(); say(green('  shell perm: ' + value)); return; }
@@ -1459,6 +1469,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     if (input === '/build') { mode = 'build'; Object.assign(state, normalize({ ...state, mode })); say(green('Build mode: real changes.')); if (TUI) drawStatus(); return; }
     if (input === '/reason') {
       Object.assign(state, normalize({ ...state, reasoning: state.reasoning === 'high' ? 'low' : 'high' }));
+      try { saveConfig(state); } catch {}   // a toggle that forgets itself is a trap
       say(dim('Reasoning effort: ' + state.reasoning));
       if (TUI) drawStatus();
       return;
