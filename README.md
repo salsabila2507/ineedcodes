@@ -151,7 +151,7 @@ ineed serve --token <secret>          # a local HTTP API for an app
 
 **Telegram.** Create a bot with @BotFather, then send it a message. Every chat is refused until you allow it: the bot replies with the chat id it saw, and you add it with `--chats 1234567` (or `telegramChats` in the config). `/status` shows what it is doing; anything else is a task.
 
-**HTTP.** `POST /task` with `{"text": "..."}` accepts work and answers `202` at once, `GET /events` streams what happens (server-sent events: `started`, `tool`, `note`, `done`, `error`), and `GET /health` returns whether it is busy, for how many, and in which folder. It listens on `127.0.0.1` only, and `--token` requires `Authorization: Bearer <token>` on every call except `/health`.
+**HTTP.** `POST /task` with `{"text": "..."}` accepts work and answers `202` at once with the id of the task it queued, `GET /events` streams what happens (server-sent events: `started`, `tool`, `note`, `done`, `error`, each carrying `task`), `GET /events?task=<id>` keeps only that task's events, replays the ones it already produced, and closes once it is over, and `GET /health` returns whether it is busy and for how many. It listens on `127.0.0.1` only, and `--token` requires `Authorization: Bearer <token>` on every call, `/health` included.
 
 Both run in the folder you start them in, with the saved provider, model and permissions. There is nobody to approve a command in a chat, so `permEdit` and `permShell` decide: `ask` behaves like "nobody to ask" and lets the task run. Keep remote control to chats and networks you trust.
 

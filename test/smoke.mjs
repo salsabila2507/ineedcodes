@@ -1528,8 +1528,22 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   const sse = await fetch(base + '/events', { headers: { authorization: 'Bearer t0k' } });
   const reader = sse.body.getReader();
   const accepted = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer t0k' }, body: JSON.stringify({ text: 'create hello.txt' }) });
+  const acceptedBody = await accepted.clone().json().catch(() => ({}));
   let streamed = '';
   const dec = new TextDecoder();
+  // a second stream asks for a task that never ran: it must not see this one
+  const narrow = await fetch(base + '/events?task=t-nobody', { headers: { authorization: 'Bearer t0k' } });
+  const narrowReader = narrow.body.getReader();
+  let narrowed = '';
+  const pumped = (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await narrowReader.read();
+        if (done) break;
+        narrowed += dec.decode(value);
+      }
+    } catch {}
+  })();
   const readUntil = async (marker, ms) => {
     const until = Date.now() + ms;
     while (!streamed.includes(marker) && Date.now() < until) {
@@ -1541,8 +1555,71 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   const streamWait = readUntil('event: done', 60_000);
   await streamWait;
   reader.cancel().catch(() => {});
+  narrowReader.cancel().catch(() => {});
+  await pumped;
   check('serve: a task from the API runs in the folder and streams events back',
     accepted.status === 202 && streamed.includes('event: started') && streamed.includes('event: done') && /"text":"OK"/.test(streamed), streamed.slice(-400));
+  // task ids: POST /task names the task it queued, and the events of that task
+  // carry the same id, so a client can tell two tasks apart
+  const taskId = typeof acceptedBody.id === 'string' && acceptedBody.id ? acceptedBody.id : '(none)';
+  const dataLines = streamed.split('\n').filter(l => l.startsWith('data: ')).map(l => { try { return JSON.parse(l.slice(6)); } catch { return null; } }).filter(Boolean);
+  const taskEvents = dataLines.filter(e => e.type);
+  check('serve: /task returns the id of the task it queued and every event carries it',
+    accepted.status === 202 && acceptedBody.ok === true && taskId !== '(none)'
+      && taskEvents.length > 0 && taskEvents.every(e => e.task === taskId),
+    JSON.stringify({ id: acceptedBody.id, tags: taskEvents.map(e => [e.type, e.task]) }).slice(0, 300));
+  check('serve: /events?task=<id> keeps another task\'s events out of the stream',
+    narrowed.includes('event: ready') && !narrowed.includes('event: started') && !narrowed.includes('event: done'),
+    narrowed.slice(0, 300));
+  // a client learns the id from the 202 and opens its stream afterwards, and a
+  // fast task is over by then: the events it missed come back, then the stream ends
+  // bounded: a stream that neither replays nor ends must fail, not hang the suite
+  const readAll = async id => {
+    try {
+      const r = await fetch(base + '/events?task=' + encodeURIComponent(id), { headers: { authorization: 'Bearer t0k' }, signal: AbortSignal.timeout(8000) });
+      return await r.text();
+    } catch { return ''; }
+  };
+  const replayText = await readAll(taskId);
+  check('serve: /events?task=<id> names its filter, replays a finished task, then closes',
+    replayText.includes('event: ready') && replayText.includes('"task":"' + taskId + '"')
+      && /event: started/.test(replayText) && /event: done/.test(replayText), replayText.slice(0, 400));
+  // the exact order a real client is forced into: POST, learn the id from the
+  // 202, watch the task finish, and only then open its own filtered stream
+  const watcher = await fetch(base + '/events', { headers: { authorization: 'Bearer t0k' } });
+  const watchReader = watcher.body.getReader();
+  let watchText = '';
+  const watchPump = (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await watchReader.read();
+        if (done) break;
+        watchText += dec.decode(value);
+      }
+    } catch {}
+  })();
+  const later = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer t0k' }, body: JSON.stringify({ text: 'say hi once more' }) }).then(r => r.json());
+  const finishBy = Date.now() + 60_000;
+  while (!watchText.includes('event: done') && Date.now() < finishBy) await new Promise(r => setTimeout(r, 50));
+  watchReader.cancel().catch(() => {});
+  await watchPump.catch(() => {});
+  const laterText = await readAll(later.id);
+  check('serve: /events?task=<id> opened after the task finished still replays its done',
+    watchText.includes('event: done') && /^event: done$/m.test(laterText) && laterText.includes('"task":"' + later.id + '"'),
+    laterText.slice(-300));
+
+  const wrongToken = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer nope' }, body: '{"text":"hi"}' });
+  check('serve: a wrong token is refused like a missing one', wrongToken.status === 401, String(wrongToken.status));
+  const huge = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer t0k' }, body: JSON.stringify({ text: 'x'.repeat(120_000) }) });
+  check('serve: /task answers 413 for a body over 100 KB instead of dropping the socket', huge.status === 413, String(huge.status));
+  // an app that keeps a stream open must not make shutdown hang
+  const late = await startHttp(host, { port: 0, token: 't0k' });
+  const lateSse = await fetch('http://127.0.0.1:' + late.port + '/events', { headers: { authorization: 'Bearer t0k' } });
+  const lateReader = lateSse.body.getReader();
+  await lateReader.read();
+  const closed = await Promise.race([late.close().then(() => 'closed'), new Promise(r => setTimeout(() => r('timeout'), 5000))]);
+  lateReader.cancel().catch(() => {});
+  check('serve: close() resolves while an event client is still attached', closed === 'closed', closed);
   await http1.close();
   check('serve: events reach plain listeners too', events.includes('started') && events.includes('done'), events.join(','));
 
@@ -1665,17 +1742,29 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
 
 // ── real terminal: bracketed paste is staged, not run (needs a pty) ──
 if (process.platform !== 'win32' && spawnSync('script', ['--version']).status === 0) {
-  const ttySession = (input, waitMs = 5000) => new Promise(resolve => {
+  // after: [{ match, text }] types text once the session has printed match, so a
+  // command that needs the finished answer never races a fixed delay
+  const ttySession = (input, waitMs = 5000, later = [], after = []) => new Promise(resolve => {
     // util-linux `script` allocates a pty, so the TUI path runs for real
     const child = spawn('script', ['-qec', `${process.execPath} ${JSON.stringify(CLI)}`, '/dev/null'], {
       cwd: TMP,
       env: { ...process.env, INEED_CONFIG_DIR: CFG, TERM: 'xterm-256color', INEED_NO_MEMORY: '1' }
     });
     let out = '';
-    child.stdout.on('data', c => out += c);
-    child.stderr.on('data', c => out += c);
+    const pending = after.map(a => ({ ...a, sent: false }));
+    const take = c => {
+      out += c;
+      for (const a of pending) {
+        if (a.sent || !out.includes(a.match)) continue;
+        a.sent = true;
+        try { child.stdin.write(a.text); } catch {}
+      }
+    };
+    child.stdout.on('data', take);
+    child.stderr.on('data', take);
     const killer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, waitMs + 8000);
     child.stdin.write(input);
+    for (const [at, text] of later) setTimeout(() => { try { child.stdin.write(text); } catch {} }, at);
     setTimeout(() => { try { child.stdin.write('/exit\n'); } catch {} }, waitMs);
     child.on('close', code => { clearTimeout(killer); resolve({ code, out }); });
   });
@@ -1693,6 +1782,14 @@ if (process.platform !== 'win32' && spawnSync('script', ['--version']).status ==
     paste.out.includes('PASTE-ONE-TASK') && !paste.out.includes('PASTE-SPLIT-INTO-TWO')
     && fs.existsSync(pasted) && fs.readFileSync(pasted, 'utf8').includes('line two'),
     paste.out.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '').slice(-400));
+  // /copy reaches the system clipboard only through the terminal (OSC 52), so
+  // this is the one place it can be seen: a pty with an answer already printed
+  const copied = await ttySession('say something\n', 9000, [], [{ match: 'PASTE-', text: '/copy\n' }]);
+  const copiedFile = path.join(CFG, 'last-copy.txt');
+  check('tty: /copy sends OSC 52 to a real terminal and saves the answer',
+    copied.out.includes('\u001b]52;c;') && fs.existsSync(copiedFile) && fs.readFileSync(copiedFile, 'utf8').trim().length > 0,
+    copied.out.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '').slice(-300));
+  fs.rmSync(copiedFile, { force: true });
   server.close();
 }
 
@@ -2748,7 +2845,9 @@ if (process.platform !== 'win32') {
       /agents: .*\boc\b/.test(out) && out.includes('oc:fake-1'), out.slice(-700));
   }
   {
-    // mouse capture blocks the terminal's own selection, so /copy is the way out
+    // mouse capture blocks the terminal's own selection, so /copy is the way out.
+    // A piped session has no terminal to carry OSC 52, so the escape is proved
+    // below under a real pty; here the file is what must land.
     const { server, port } = await mock('default');
     fs.writeFileSync(path.join(CFG, 'config.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:' + port + '/v1', apiKey: SECRET, model: 'mock-mini', permEdit: 'allow', permShell: 'allow' }), { mode: 0o600 });
     const { code, out } = await run([], { input: 'say something\n/copy\n/exit\n' });
