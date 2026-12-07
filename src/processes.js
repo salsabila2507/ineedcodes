@@ -10,7 +10,9 @@ import * as os from 'node:os';
 import { isDestructive } from './tools.js';
 
 const registry = new Map(); // name -> { child, logPath, command, started, exited }
-const LOG_DIR = path.join(os.tmpdir(), 'ineed-procs');
+// A per-user folder with mode 0700: the old fixed name under 1777 /tmp let another
+// local user pre-create it, or a symlink inside it, and read what a command printed
+const LOG_DIR = path.join(os.homedir(), '.ineedcodes', 'logs');
 
 // kill a whole process group when possible: with shell:true the command runs as
 // `sh -c ...`, and killing only the shell would orphan its children
@@ -30,7 +32,10 @@ const killEntry = (e, sig) => {
   try {
     if (process.platform === 'win32') {
       const exe = path.join(process.env.SystemRoot, 'System32', 'taskkill.exe');
-      const r = spawnSync(exe, ['/PID', String(e.child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000, stdio: 'ignore' });
+      // /F is a hard kill; without it taskkill asks the process to close first,
+      // which is what SIGTERM means elsewhere. Force only if the ask is ignored.
+      const graceful = spawnSync(exe, ['/PID', String(e.child.pid), '/T'], { windowsHide: true, timeout: 3000, stdio: 'ignore' });
+      const r = graceful.status === 0 ? graceful : spawnSync(exe, ['/PID', String(e.child.pid), '/T', '/F'], { windowsHide: true, timeout: 5000, stdio: 'ignore' });
       return !r.error && r.status === 0;
     }
     process.kill(-e.child.pid, sig);
@@ -122,13 +127,18 @@ export function runProcTool(name, input, cwd = process.cwd()) {
     if (registry.has(n) && !finished(registry.get(n))) {
       return { output: `Error: "${n}" is already running (pid ${registry.get(n).child.pid}). Stop it first.` };
     }
-    fs.mkdirSync(LOG_DIR, { recursive: true });
+    fs.mkdirSync(LOG_DIR, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(LOG_DIR, 0o700); } catch {}
     // keyed by folder too: two projects both running "dev" used to write, and
     // truncate, the same file in the machine-wide temp folder
     const tag = crypto.createHash('sha1').update(String(cwd)).digest('hex').slice(0, 8);
     const logPath = path.join(LOG_DIR, tag + '-' + n + '.log');
     // each start gets a clean log: mixing runs made process_output show the old one
-    const out = fs.openSync(logPath, 'w');
+    // never follow a symlink someone planted in the log folder
+    try {
+      if (fs.lstatSync(logPath).isSymbolicLink()) fs.unlinkSync(logPath);
+    } catch {}
+    const out = fs.openSync(logPath, 'w', 0o600);
     let child;
     try {
       // run in the project the agent is working in, not the home directory.
@@ -150,14 +160,6 @@ export function runProcTool(name, input, cwd = process.cwd()) {
     registry.set(n, entry);
     child.on('error', () => { entry.exited = true; });
     child.on('exit', () => { entry.exited = true; if (process.platform !== 'win32') groupGone(entry); });
-    // a command that cannot run at all must not be reported as "Started (pid …)":
-    // both failures a person hits are checkable before spawning
-    let tail = '';
-    try { tail = fs.readFileSync(logPath, 'utf8').trim().split('\n').slice(-2).join(' | '); } catch {}
-    if (tail && /not found|No such file|is not recognized|cannot find/i.test(tail)) {
-      registry.delete(n);
-      return { output: `Error: "${n}" did not start: ${tail.slice(0, 200)}` };
-    }
     return { output: `Started "${n}" (pid ${child.pid}). log: ${logPath}` };
   }
 

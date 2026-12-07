@@ -391,8 +391,14 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
       const runOneCall = async call => {
         let input = {};
         let cutOff = null;
-        const rawArgs = String(call.function?.arguments ?? '');
-        try { input = JSON.parse(rawArgs || '{}'); } catch { cutOff = rawArgs; }
+        const argsValue = call.function?.arguments;
+        if (argsValue && typeof argsValue === 'object') {
+          // some gateways hand back the parsed object instead of a JSON string
+          input = argsValue;
+        } else {
+          const rawArgs = String(argsValue ?? '');
+          try { input = JSON.parse(rawArgs || '{}'); } catch { cutOff = rawArgs; }
+        }
         hooks.onTool?.(call.function?.name, input);
         let result;
         let resultRendered = false;   // some hooks render the result themselves
@@ -513,6 +519,8 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
             if (allowedNow && !plan && isEdit
               && !/^(Refused|Error|Denied)/.test(String(result.output))) {
               changed.add(String(input.path ?? ''));
+              // a move or a copy leaves a new file behind as well
+              if (name === 'copy_file' || name === 'move_file') changed.add(String(input.to ?? ''));
               // humanizer pass: prose files only (html/md/txt), code never touched
               // Finish before any following edit to the same document.
               if (name === 'write_file' && cfg.humanize !== false) {

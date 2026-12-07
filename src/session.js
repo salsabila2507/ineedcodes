@@ -209,7 +209,9 @@ async function compactHistory(cfg, history, hooks = {}) {
       return [{ role: 'user', content: '[conversation checkpoint] ' + summary }, { role: 'assistant', content: 'Checkpoint noted. Continuing from there.' }, ...rest];
     }
   } catch {}
-  return history.slice(-10); // provider unavailable: keep the newest turns
+  // the summariser is unavailable or its reply was too short: cutting the history
+  // to ten turns here was then written over the saved session, wiping it silently
+  return history;
 }
 
 function wrapLines(text, width) {
@@ -806,8 +808,13 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       onText: t => { stop(); },
       onFallback: (next, err) => {
         stop();
-        if (err) say(T.muted('  ◇ that agent could not finish (' + trunc(String(err.message ?? err), 50) + '), trying ') + T.text(next));
-        else say(T.muted('  ◇ answered by ') + T.text(next));
+        if (err) {
+          // the failed agent's half answer must not run into the next one's
+          lastStreamedForHooks = '';
+          say(T.muted('  ◇ that agent could not finish (' + trunc(String(err.message ?? err), 50) + '), trying ') + T.text(next));
+        } else {
+          say(T.muted('  ◇ answered by ') + T.text(next));
+        }
       },
       onAcpLine: line => {
         stop();
@@ -1630,9 +1637,12 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       } catch {}
       // OSC 52 works in Windows Terminal, iTerm2, kitty, WezTerm and most modern
       // terminals; where it is ignored the file path is the way out
-      try {
-        process.stdout.write('\x1b]52;c;' + Buffer.from(body, 'utf8').toString('base64') + '\x07');
-      } catch {}
+      // a classic console would print the escape itself; the file is the way out there
+      if (!legacyConsole && process.stdout.isTTY) {
+        try {
+          process.stdout.write('\x1b]52;c;' + Buffer.from(body, 'utf8').toString('base64') + '\x07');
+        } catch {}
+      }
       say(green('  copied') + dim((all ? ' the whole conversation' : ' the last answer') + ' to the clipboard')
         + (saved ? dim('   also saved to ' + file) : ''));
       if (TUI) drawStatus();
@@ -1724,6 +1734,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         lastBoost = b;
         say(cyan(`  ⚡ boost ${b.branch}`) + dim(` worktree at ${b.dir}`));
         const res = await runObjective(state, objective, b.dir, [], { ...hooksForRun(), skipMemory: true });
+        pendingAnswers.length = 0;   // a stray "y" must not approve the next task
         say((res.aborted ? yellow('  ■ Stopped') : green('  ⚡ Boost task done')) + dim(` in ${b.branch}`));
         const c = boost.commitBoost(b.dir, 'boost: ' + objective.slice(0, 80));
         if (c && c.empty && c.ignored?.length) {
@@ -2288,7 +2299,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     // Bottom pad carries the few facts a person needs while composing, on the
     // right and dim: where am I, is memory on, how much will it ask. Three at
     // most, and dropped one by one when the terminal is narrow.
-    const bits = [shortPath(process.cwd())];
+    const bits = [trunc(shortPath(process.cwd()), 30)];
     if (cols >= 64) bits.push(state.memory ? 'icm on' : 'icm off');
     if (cols >= 84) bits.push(state.permEdit === 'allow' && state.permShell === 'allow' ? 'perm auto' : 'perm ask');
     const hint = bits.join(' · ');
@@ -2474,7 +2485,10 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   const layout = (opts = {}) => {
     const rows = process.stdout.rows || 24;
     statusRow = rows;
-    composerRows = composerRowsFor(busy ? typedAhead : (rl.line ?? ''), Math.max(10, (process.stdout.columns || 80) - 7), (process.stdout.columns || 80));
+    // the staged paste owns the box while it is there: sizing from rl.line alone
+    // kept an eight-line paste painted as three rows
+    const composerText = stagedPaste || (busy ? typedAhead : (rl.line ?? ''));
+    composerRows = composerRowsFor(composerText, Math.max(10, (process.stdout.columns || 80) - 7), (process.stdout.columns || 80));
     // composer spans composerRows rows and must end one above the status bar
     composerTop = Math.max(chatTop + 2, statusRow - composerRows);
     workRow = composerTop - 1;                 // live working line above the composer

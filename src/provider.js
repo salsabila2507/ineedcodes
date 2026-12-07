@@ -317,9 +317,10 @@ const STREAM_STALL_MS = 90_000;
 
 function mergeToolDeltas(calls, deltas = []) {
   for (const [pos, delta] of (deltas ?? []).entries()) {
-    // a fragment with no index continues the call already open, never call 0
+    // a fragment with no index continues the call that is already open: the
+    // position inside this chunk says nothing about which call it belongs to
     const index = Number.isSafeInteger(delta.index) ? delta.index
-      : (pos === 0 && !delta.id && !delta.function?.name && calls.size ? [...calls.keys()].pop() : pos);
+      : (!delta.id && !delta.function?.name && calls.size ? [...calls.keys()].pop() : pos);
     if (!Number.isSafeInteger(index) || index < 0) throw new Error('Invalid tool call index');
     const call = calls.get(index) ?? { id: 'call_' + index, type: 'function', function: { name: '', arguments: '' } };
     if (delta.id) call.id = delta.id;
@@ -561,6 +562,9 @@ function parseMessage(json) {
   }
   const msg = { ...choice.message, content };
   if (toolCalls.length) msg.tool_calls = toolCalls;
+  // the reply can stop because the output limit was hit: without this flag the
+  // loop handed a cut-off sentence to the person as the finished work
+  if (choice.finish_reason === 'length' || choice.finish_reason === 'max_tokens') msg._truncated = true;
   // surface token usage when the provider returns it (OpenAI-style usage block)
   if (json.usage) msg._usage = {
     input: json.usage.prompt_tokens ?? 0,
