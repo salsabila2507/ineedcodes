@@ -1712,17 +1712,29 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
 
 // ── real terminal: bracketed paste is staged, not run (needs a pty) ──
 if (process.platform !== 'win32' && spawnSync('script', ['--version']).status === 0) {
-  const ttySession = (input, waitMs = 5000) => new Promise(resolve => {
+  // after: [{ match, text }] types text once the session has printed match, so a
+  // command that needs the finished answer never races a fixed delay
+  const ttySession = (input, waitMs = 5000, later = [], after = []) => new Promise(resolve => {
     // util-linux `script` allocates a pty, so the TUI path runs for real
     const child = spawn('script', ['-qec', `${process.execPath} ${JSON.stringify(CLI)}`, '/dev/null'], {
       cwd: TMP,
       env: { ...process.env, INEED_CONFIG_DIR: CFG, TERM: 'xterm-256color', INEED_NO_MEMORY: '1' }
     });
     let out = '';
-    child.stdout.on('data', c => out += c);
-    child.stderr.on('data', c => out += c);
+    const pending = after.map(a => ({ ...a, sent: false }));
+    const take = c => {
+      out += c;
+      for (const a of pending) {
+        if (a.sent || !out.includes(a.match)) continue;
+        a.sent = true;
+        try { child.stdin.write(a.text); } catch {}
+      }
+    };
+    child.stdout.on('data', take);
+    child.stderr.on('data', take);
     const killer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, waitMs + 8000);
     child.stdin.write(input);
+    for (const [at, text] of later) setTimeout(() => { try { child.stdin.write(text); } catch {} }, at);
     setTimeout(() => { try { child.stdin.write('/exit\n'); } catch {} }, waitMs);
     child.on('close', code => { clearTimeout(killer); resolve({ code, out }); });
   });
@@ -1740,6 +1752,14 @@ if (process.platform !== 'win32' && spawnSync('script', ['--version']).status ==
     paste.out.includes('PASTE-ONE-TASK') && !paste.out.includes('PASTE-SPLIT-INTO-TWO')
     && fs.existsSync(pasted) && fs.readFileSync(pasted, 'utf8').includes('line two'),
     paste.out.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '').slice(-400));
+  // /copy reaches the system clipboard only through the terminal (OSC 52), so
+  // this is the one place it can be seen: a pty with an answer already printed
+  const copied = await ttySession('say something\n', 9000, [], [{ match: 'PASTE-', text: '/copy\n' }]);
+  const copiedFile = path.join(CFG, 'last-copy.txt');
+  check('tty: /copy sends OSC 52 to a real terminal and saves the answer',
+    copied.out.includes('\u001b]52;c;') && fs.existsSync(copiedFile) && fs.readFileSync(copiedFile, 'utf8').trim().length > 0,
+    copied.out.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '').slice(-300));
+  fs.rmSync(copiedFile, { force: true });
   server.close();
 }
 
@@ -2795,7 +2815,9 @@ if (process.platform !== 'win32') {
       /agents: .*\boc\b/.test(out) && out.includes('oc:fake-1'), out.slice(-700));
   }
   {
-    // mouse capture blocks the terminal's own selection, so /copy is the way out
+    // mouse capture blocks the terminal's own selection, so /copy is the way out.
+    // A piped session has no terminal to carry OSC 52, so the escape is proved
+    // below under a real pty; here the file is what must land.
     const { server, port } = await mock('default');
     fs.writeFileSync(path.join(CFG, 'config.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:' + port + '/v1', apiKey: SECRET, model: 'mock-mini', permEdit: 'allow', permShell: 'allow' }), { mode: 0o600 });
     const { code, out } = await run([], { input: 'say something\n/copy\n/exit\n' });
