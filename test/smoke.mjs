@@ -1573,11 +1573,41 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
     narrowed.slice(0, 300));
   // a client learns the id from the 202 and opens its stream afterwards, and a
   // fast task is over by then: the events it missed come back, then the stream ends
-  const replay = await fetch(base + '/events?task=' + encodeURIComponent(taskId), { headers: { authorization: 'Bearer t0k' } });
-  const replayText = await replay.text();
+  // bounded: a stream that neither replays nor ends must fail, not hang the suite
+  const readAll = async id => {
+    try {
+      const r = await fetch(base + '/events?task=' + encodeURIComponent(id), { headers: { authorization: 'Bearer t0k' }, signal: AbortSignal.timeout(8000) });
+      return await r.text();
+    } catch { return ''; }
+  };
+  const replayText = await readAll(taskId);
   check('serve: /events?task=<id> names its filter, replays a finished task, then closes',
     replayText.includes('event: ready') && replayText.includes('"task":"' + taskId + '"')
       && /event: started/.test(replayText) && /event: done/.test(replayText), replayText.slice(0, 400));
+  // the exact order a real client is forced into: POST, learn the id from the
+  // 202, watch the task finish, and only then open its own filtered stream
+  const watcher = await fetch(base + '/events', { headers: { authorization: 'Bearer t0k' } });
+  const watchReader = watcher.body.getReader();
+  let watchText = '';
+  const watchPump = (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await watchReader.read();
+        if (done) break;
+        watchText += dec.decode(value);
+      }
+    } catch {}
+  })();
+  const later = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer t0k' }, body: JSON.stringify({ text: 'say hi once more' }) }).then(r => r.json());
+  const finishBy = Date.now() + 60_000;
+  while (!watchText.includes('event: done') && Date.now() < finishBy) await new Promise(r => setTimeout(r, 50));
+  watchReader.cancel().catch(() => {});
+  await watchPump.catch(() => {});
+  const laterText = await readAll(later.id);
+  check('serve: /events?task=<id> opened after the task finished still replays its done',
+    watchText.includes('event: done') && /^event: done$/m.test(laterText) && laterText.includes('"task":"' + later.id + '"'),
+    laterText.slice(-300));
+
   const wrongToken = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer nope' }, body: '{"text":"hi"}' });
   check('serve: a wrong token is refused like a missing one', wrongToken.status === 401, String(wrongToken.status));
   const huge = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer t0k' }, body: JSON.stringify({ text: 'x'.repeat(120_000) }) });
