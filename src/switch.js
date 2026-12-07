@@ -45,7 +45,14 @@ export async function switchProviderLive(cfg, name, { signal, save = true } = {}
   if (save && model !== wanted) {
     next.providers = { ...next.providers, [name]: { ...next.providers[name], model } };
   }
-  if (save) { try { saveConfig(next); } catch {} }
+  if (save) {
+    try {
+      saveConfig(next);
+    } catch (err) {
+      // a switch that is never saved is gone at the next start: say it now
+      return { ok: false, error: 'switched for this session, but saving failed: ' + String(err?.message ?? err) };
+    }
+  }
   return {
     ok: true,
     cfg: next,

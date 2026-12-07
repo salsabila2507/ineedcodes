@@ -47,6 +47,9 @@ export function isPrivateHost(hostname) {
       host = [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
     }
   }
+  // "[::]" and "[0:0:0:0:0:0:0:0]" are the unspecified address, which on most
+  // systems reaches this machine's services
+  if (/^(::|0+:0*:0*:0*:0*:0*:0*:0*)$/.test(host)) return true;
   if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
   return PRIVATE.some(re => re.test(host));
 }

@@ -38,12 +38,17 @@ const GIT_TOOLS = {
   git_branch: () => [['branch', '--list']],
   git_add: (input) => [['add', ...(String(input.paths ?? '.').split(/\s+/).filter(Boolean))]],
   git_commit: (input) => [['commit', '-m', String(input.message ?? 'update').slice(0, 200), '--no-gpg-sign']],
-  git_restore: (input) => [['restore', String(input.path ?? '.')]]
+  git_restore: (input) => [['restore', String(input.path ?? '')]]
 };
 
 export function runGitTool(name, input, cwd) {
   const spec = GIT_TOOLS[name];
   if (!spec) return { output: `Unknown git tool: ${name}` };
+  // the schema says "one path": defaulting to "." threw away every unstaged
+  // change in the repository while the result looked like an empty restore
+  if (name === 'git_restore' && !String(input?.path ?? '').trim()) {
+    return { output: 'Error: git_restore needs a path (a file or a folder). Nothing was restored.' };
+  }
   const r = git(['rev-parse', '--is-inside-work-tree'], cwd);
   if (!r.ok || r.out !== 'true') return { output: 'Error: not a git repository.' };
   // multi-command specs (git_diff: stat + full diff) combine their outputs
@@ -327,8 +332,13 @@ export function runTool(name, input, cwd) {
     if (name === 'read_file_range') {
       if (isSecret(abs)) return { output: 'Refused: that looks like a secret file, and secrets never enter the model context.' };
       const all = fs.readFileSync(abs, 'utf8').split('\n');
-      const offset = Math.max(1, Number(input.offset ?? 1));
-      const limit = Math.max(1, Math.min(2_000, Number(input.limit ?? 200)));
+      const rawOffset = Number(input.offset ?? 1);
+      const rawLimit = Number(input.limit ?? 200);
+      if (!Number.isFinite(rawOffset) || !Number.isFinite(rawLimit)) {
+        return { output: 'Error: offset and limit must be numbers (offset 1 is the first line).' };
+      }
+      const offset = Math.max(1, Math.floor(rawOffset));
+      const limit = Math.max(1, Math.min(2_000, Math.floor(rawLimit)));
       const slice = all.slice(offset - 1, offset - 1 + limit);
       const numbered = slice.map((l, i) => `${offset + i}: ${l}`).join('\n');
       return { output: `${abs} lines ${offset}-${offset + slice.length - 1} of ${all.length}\n${numbered.slice(0, 60_000)}` };
@@ -373,6 +383,9 @@ const DESTRUCTIVE = [
   /\bgit\s+reset\s+--hard\b/i,
   /\bgit\s+clean\b[^\n]*-[a-zA-Z]*[dfx]/i,       // git clean -fd, -fdx
   /\bgit\s+checkout\s+--\s+\./i,
+  /\brm\s+(-[a-zA-Z]*r[a-zA-Z]*\s+.*--force|-r\b.*--force|--recursive\b.*--force)/i,   // -r --force
+  /\bfind\b[^\n]*\s-delete\b/i,          // find . -delete
+  /\btruncate\s+-s\s*0\b/i,              // truncate -s 0 file
   /\bgit\s+branch\s+-D\b/i,
   /\bgit\s+filter-branch\b|\bgit\s+reflog\s+expire\b/i,
   /\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(ba|z|k|)sh\b/i,   // curl ... | sh
