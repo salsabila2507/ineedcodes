@@ -1571,12 +1571,13 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   check('serve: /events?task=<id> keeps another task\'s events out of the stream',
     narrowed.includes('event: ready') && !narrowed.includes('event: started') && !narrowed.includes('event: done'),
     narrowed.slice(0, 300));
-  const narrowedSelf = await fetch(base + '/events?task=' + encodeURIComponent(taskId), { headers: { authorization: 'Bearer t0k' } });
-  const selfReader = narrowedSelf.body.getReader();
-  const selfReady = await selfReader.read();
-  selfReader.cancel().catch(() => {});
-  const selfFirst = dec.decode(selfReady.value ?? new Uint8Array());
-  check('serve: /events?task=<id> names the filter it applied', /"task":"/.test(selfFirst) && selfFirst.includes(taskId), selfFirst.slice(0, 200));
+  // a client learns the id from the 202 and opens its stream afterwards, and a
+  // fast task is over by then: the events it missed come back, then the stream ends
+  const replay = await fetch(base + '/events?task=' + encodeURIComponent(taskId), { headers: { authorization: 'Bearer t0k' } });
+  const replayText = await replay.text();
+  check('serve: /events?task=<id> names its filter, replays a finished task, then closes',
+    replayText.includes('event: ready') && replayText.includes('"task":"' + taskId + '"')
+      && /event: started/.test(replayText) && /event: done/.test(replayText), replayText.slice(0, 400));
   const wrongToken = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer nope' }, body: '{"text":"hi"}' });
   check('serve: a wrong token is refused like a missing one', wrongToken.status === 401, String(wrongToken.status));
   const huge = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer t0k' }, body: JSON.stringify({ text: 'x'.repeat(120_000) }) });

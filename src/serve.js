@@ -22,14 +22,37 @@ export function createHost(cfg, { cwd, onEvent = () => {} } = {}) {
   };
   const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
 
+  // A client learns a task's id from the 202 and only then opens its stream, and
+  // a fast task can finish in between: the last events of recent tasks are kept
+  // so a late watcher still sees how its task ended.
+  const KEEP_TASKS = 32;
+  const KEEP_BYTES = 256 * 1024;
+  const history = new Map();
+  const remember = (id, event) => {
+    let h = history.get(id);
+    if (!h) {
+      h = { events: [], bytes: 0, done: false };
+      history.set(id, h);
+      while (history.size > KEEP_TASKS) history.delete(history.keys().next().value);
+    }
+    h.events.push(event);
+    h.bytes += JSON.stringify(event).length;
+    if (event.type === 'done' || event.type === 'error') h.done = true;
+    while (h.bytes > KEEP_BYTES && h.events.length > 1) h.bytes -= JSON.stringify(h.events.shift()).length;
+  };
+
   // Every task gets an id when it is queued, and every event it causes carries
   // it: a client watching one task can ignore another's notes without diffing
   // text, and a phone can ask about the task it sent.
   const submit = text => {
     const task = String(text ?? '').trim();
     const id = 't' + nextId++;
-    const emitTask = event => emit({ ...event, task: id });
-    if (stopping) return Promise.resolve({ answer: 'Stopped before it started.', changed: [], id });
+    const emitTask = event => {
+      const tagged = { ...event, task: id };
+      remember(id, tagged);
+      emit(tagged);
+    };
+    if (stopping) return Object.assign(Promise.resolve({ answer: 'Stopped before it started.', changed: [], id }), { id });
     const run = tail.then(async () => {
       queued--;
       if (!task) return { answer: '', id };
@@ -78,7 +101,9 @@ export function createHost(cfg, { cwd, onEvent = () => {} } = {}) {
     await Promise.race([tail.catch(() => {}), new Promise(r => setTimeout(r, waitMs))]);
   };
 
-  return { submit, subscribe, stop, status: () => ({ busy, queued, cwd, model: cfg?.model ?? '' }) };
+  // what an /events client needs to catch up on a task that already moved on
+  const replay = id => history.get(String(id ?? '')) ?? null;
+  return { submit, subscribe, replay, stop, status: () => ({ busy, queued, cwd, model: cfg?.model ?? '' }) };
 }
 
 // ── HTTP: how an app (a phone, a small web UI) talks to a running ineed ──
@@ -138,6 +163,19 @@ export function startHttp(host, { port = 7777, token = '', hostname = '127.0.0.1
       // the response closing is what means the app went away; req 'close' fires
       // as soon as the request body ends, which would drop the stream at once
       res.on('close', () => { listeners.delete(off); off(); clearInterval(beat); streams.delete(end); });
+      // a watcher that asked for a task which already finished gets its events
+      // replayed and then the stream ends, instead of a ping every 15 seconds
+      if (want) {
+        const past = host.replay?.(want);
+        for (const event of past?.events ?? []) push(event);
+        if (past?.done) {
+          listeners.delete(off);
+          off();
+          clearInterval(beat);
+          streams.delete(end);
+          return end();
+        }
+      }
       return;
     }
 
