@@ -14,6 +14,7 @@ export function createHost(cfg, { cwd, onEvent = () => {} } = {}) {
   let tail = Promise.resolve();
   let current = null;
   let stopping = false;
+  let nextId = 1;
   const listeners = new Set();
   const emit = event => {
     onEvent(event);
@@ -21,16 +22,21 @@ export function createHost(cfg, { cwd, onEvent = () => {} } = {}) {
   };
   const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
 
+  // Every task gets an id when it is queued, and every event it causes carries
+  // it: a client watching one task can ignore another's notes without diffing
+  // text, and a phone can ask about the task it sent.
   const submit = text => {
     const task = String(text ?? '').trim();
-    if (stopping) return Promise.resolve({ answer: 'Stopped before it started.', changed: [] });
+    const id = 't' + nextId++;
+    const emitTask = event => emit({ ...event, task: id });
+    if (stopping) return Promise.resolve({ answer: 'Stopped before it started.', changed: [], id });
     const run = tail.then(async () => {
       queued--;
-      if (!task) return { answer: '' };
+      if (!task) return { answer: '', id };
       // a shutdown drops whatever was queued: starting it would be half a task
-      if (stopping) return { answer: 'Stopped before it started.', changed: [] };
+      if (stopping) return { answer: 'Stopped before it started.', changed: [], id };
       busy = true;
-      emit({ type: 'started', text: task });
+      emitTask({ type: 'started', text: task });
       try {
         // an agent model runs in the agent's own hands, and the agent may only be
         // driven by a person: remote work always goes through ineed's own loop
@@ -40,26 +46,28 @@ export function createHost(cfg, { cwd, onEvent = () => {} } = {}) {
         const r = await runObjective(cfg, task, cwd, [], {
           onRunStart: c => { current = c; },
           onRunEnd: () => { current = null; },
-          onNote: note => emit({ type: 'note', text: String(note) }),
-          onTool: name => emit({ type: 'tool', name }),
-          onText: t => emit({ type: 'text', text: String(t) }),
+          onNote: note => emitTask({ type: 'note', text: String(note) }),
+          onTool: name => emitTask({ type: 'tool', name }),
+          onText: t => emitTask({ type: 'text', text: String(t) }),
           drainSteer: () => []
         }, {});
-        emit({ type: 'done', text: r.answer ?? '', changed: r.changed ?? [], aborted: Boolean(r.aborted) });
-        return r;
+        emitTask({ type: 'done', text: r.answer ?? '', changed: r.changed ?? [], aborted: Boolean(r.aborted) });
+        return { ...r, id };
       } catch (err) {
         // a task can fail after it already wrote files or ran commands: say what
         // it managed to do, so a retry does not silently repeat that work
         const changed = err?.partial?.changed ?? [];
-        emit({ type: 'error', text: String(err?.message ?? err), changed, partial: true });
-        return { answer: 'Error: ' + String(err?.message ?? err), changed, partial: true };
+        emitTask({ type: 'error', text: String(err?.message ?? err), changed, partial: true });
+        return { answer: 'Error: ' + String(err?.message ?? err), changed, partial: true, id };
       } finally {
         busy = false;
       }
     });
     queued++;
     tail = run.catch(() => {});
-    return run;
+    // callers await the run; the id rides along so a caller that answers a
+    // request can name the task it just queued
+    return Object.assign(run, { id });
   };
 
   // Ctrl+C during a remote task must stop the work, not just this process: a
@@ -113,16 +121,23 @@ export function startHttp(host, { port = 7777, token = '', hostname = '127.0.0.1
     }
 
     if (req.method === 'GET' && url.pathname === '/events') {
+      // ?task=t3 narrows the stream to one task: a phone that sent task t3 does
+      // not want another client's notes, and a plain /events still gets them all
+      const want = String(url.searchParams.get('task') ?? '').trim();
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
-      res.write('event: ready\ndata: ' + JSON.stringify(host.status()) + '\n\n');
-      const push = event => res.write('event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n');
+      res.write('event: ready\ndata: ' + JSON.stringify({ ...host.status(), task: want || null }) + '\n\n');
+      const push = event => {
+        if (want && event.task !== want) return;
+        res.write('event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n');
+      };
       const off = host.subscribe(push);
       listeners.add(off);
-      streams.add(() => { try { res.end(); } catch {} });
+      const end = () => { try { res.end(); res.socket?.end(); } catch {} };
+      streams.add(end);
       const beat = setInterval(() => res.write(': ping\n\n'), 15_000);
       // the response closing is what means the app went away; req 'close' fires
       // as soon as the request body ends, which would drop the stream at once
-      res.on('close', () => { listeners.delete(off); off(); clearInterval(beat); });
+      res.on('close', () => { listeners.delete(off); off(); clearInterval(beat); streams.delete(end); });
       return;
     }
 
@@ -148,8 +163,8 @@ export function startHttp(host, { port = 7777, token = '', hostname = '127.0.0.1
         let text = '';
         try { text = String(JSON.parse(body || '{}').text ?? ''); } catch { return json(res, 400, { ok: false, error: 'body must be JSON: {"text": "..."}' }); }
         if (!text.trim()) return json(res, 400, { ok: false, error: 'text is required' });
-        host.submit(text);
-        json(res, 202, { ok: true, accepted: text.trim().slice(0, 120) });
+        const run = host.submit(text);
+        json(res, 202, { ok: true, id: run.id, accepted: text.trim().slice(0, 120) });
       });
       return;
     }
@@ -170,6 +185,11 @@ export function startHttp(host, { port = 7777, token = '', hostname = '127.0.0.1
           for (const end of streams) { try { end(); } catch {} }
           streams.clear();
           server.close(() => done());
+          // a fetch client holds a finished connection open for its keep-alive
+          // timeout, and a half-closed stream socket does the same: shutdown must
+          // not wait for either, since every response above is already complete
+          server.closeIdleConnections?.();
+          server.closeAllConnections?.();
         })
       });
     });

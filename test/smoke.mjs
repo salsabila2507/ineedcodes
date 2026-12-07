@@ -1528,8 +1528,22 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   const sse = await fetch(base + '/events', { headers: { authorization: 'Bearer t0k' } });
   const reader = sse.body.getReader();
   const accepted = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer t0k' }, body: JSON.stringify({ text: 'create hello.txt' }) });
+  const acceptedBody = await accepted.clone().json().catch(() => ({}));
   let streamed = '';
   const dec = new TextDecoder();
+  // a second stream asks for a task that never ran: it must not see this one
+  const narrow = await fetch(base + '/events?task=t-nobody', { headers: { authorization: 'Bearer t0k' } });
+  const narrowReader = narrow.body.getReader();
+  let narrowed = '';
+  const pumped = (async () => {
+    try {
+      for (;;) {
+        const { value, done } = await narrowReader.read();
+        if (done) break;
+        narrowed += dec.decode(value);
+      }
+    } catch {}
+  })();
   const readUntil = async (marker, ms) => {
     const until = Date.now() + ms;
     while (!streamed.includes(marker) && Date.now() < until) {
@@ -1541,8 +1555,40 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   const streamWait = readUntil('event: done', 60_000);
   await streamWait;
   reader.cancel().catch(() => {});
+  narrowReader.cancel().catch(() => {});
+  await pumped;
   check('serve: a task from the API runs in the folder and streams events back',
     accepted.status === 202 && streamed.includes('event: started') && streamed.includes('event: done') && /"text":"OK"/.test(streamed), streamed.slice(-400));
+  // task ids: POST /task names the task it queued, and the events of that task
+  // carry the same id, so a client can tell two tasks apart
+  const taskId = typeof acceptedBody.id === 'string' && acceptedBody.id ? acceptedBody.id : '(none)';
+  const dataLines = streamed.split('\n').filter(l => l.startsWith('data: ')).map(l => { try { return JSON.parse(l.slice(6)); } catch { return null; } }).filter(Boolean);
+  const taskEvents = dataLines.filter(e => e.type);
+  check('serve: /task returns the id of the task it queued and every event carries it',
+    accepted.status === 202 && acceptedBody.ok === true && taskId !== '(none)'
+      && taskEvents.length > 0 && taskEvents.every(e => e.task === taskId),
+    JSON.stringify({ id: acceptedBody.id, tags: taskEvents.map(e => [e.type, e.task]) }).slice(0, 300));
+  check('serve: /events?task=<id> keeps another task\'s events out of the stream',
+    narrowed.includes('event: ready') && !narrowed.includes('event: started') && !narrowed.includes('event: done'),
+    narrowed.slice(0, 300));
+  const narrowedSelf = await fetch(base + '/events?task=' + encodeURIComponent(taskId), { headers: { authorization: 'Bearer t0k' } });
+  const selfReader = narrowedSelf.body.getReader();
+  const selfReady = await selfReader.read();
+  selfReader.cancel().catch(() => {});
+  const selfFirst = dec.decode(selfReady.value ?? new Uint8Array());
+  check('serve: /events?task=<id> names the filter it applied', /"task":"/.test(selfFirst) && selfFirst.includes(taskId), selfFirst.slice(0, 200));
+  const wrongToken = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer nope' }, body: '{"text":"hi"}' });
+  check('serve: a wrong token is refused like a missing one', wrongToken.status === 401, String(wrongToken.status));
+  const huge = await fetch(base + '/task', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer t0k' }, body: JSON.stringify({ text: 'x'.repeat(120_000) }) });
+  check('serve: /task answers 413 for a body over 100 KB instead of dropping the socket', huge.status === 413, String(huge.status));
+  // an app that keeps a stream open must not make shutdown hang
+  const late = await startHttp(host, { port: 0, token: 't0k' });
+  const lateSse = await fetch('http://127.0.0.1:' + late.port + '/events', { headers: { authorization: 'Bearer t0k' } });
+  const lateReader = lateSse.body.getReader();
+  await lateReader.read();
+  const closed = await Promise.race([late.close().then(() => 'closed'), new Promise(r => setTimeout(() => r('timeout'), 5000))]);
+  lateReader.cancel().catch(() => {});
+  check('serve: close() resolves while an event client is still attached', closed === 'closed', closed);
   await http1.close();
   check('serve: events reach plain listeners too', events.includes('started') && events.includes('done'), events.join(','));
 
