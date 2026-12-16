@@ -4,12 +4,13 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { randomInt, randomUUID } from 'node:crypto';
 import { CONFIG_DIR as configDirPath } from './config.js';
 
 const DIR = path.join(configDirPath, 'sessions');
 
 const pad = n => String(n).padStart(2, '0');
-const VALID_ID = /^\d{4}-\d{4}(-\d{1,2})?$/;
+const VALID_ID = /^\d{4}-\d{4}(-\d{1,8})?$/;
 const validId = id => VALID_ID.test(String(id ?? ''));
 
 export function newSessionId(d = new Date()) {
@@ -18,40 +19,25 @@ export function newSessionId(d = new Date()) {
 
 export function saveSession(data) {
   fs.mkdirSync(DIR, { recursive: true });
-  const known = validId(data.id);
-  let id = known ? data.id : newSessionId();
-  const body = JSON.stringify({ ...data, id, time: Date.now() }, null, 2);
-  const write = (file, payload, flag = 'w') => {
-    // a torn write leaves invalid JSON, and the next /resume would find nothing:
-    // write a temporary file and rename it into place
-    const tmp = file + '.tmp-' + process.pid;
-    fs.writeFileSync(tmp, payload, { flag: flag === 'wx' ? 'wx' : 'w', mode: 0o600 });
-    fs.renameSync(tmp, file);
-  };
-  if (known) {
-    write(path.join(DIR, id + '.json'), body);
-    return id;
-  }
-  // existsSync then write is a race: two sessions saving in the same instant picked
-  // the same id and one history overwrote the other. wx fails on an existing file
-  const base = id;
-  for (let n = 1; n < 100; n++) {
-    const candidate = n === 1 ? base : `${base}-${n}`;
-    const target = path.join(DIR, candidate + '.json');
-    const tmp = target + '.tmp-' + process.pid;
+  const updating = validId(data.id);
+  const base = updating ? data.id : newSessionId();
+  for (let attempt = 0; attempt < 32; attempt++) {
+    const id = attempt === 0 ? base : `${base}-${randomInt(10_000_000, 100_000_000)}`;
+    const target = path.join(DIR, id + '.json');
+    const tmp = path.join(DIR, '.tmp-' + randomUUID());
+    const fd = fs.openSync(tmp, 'wx', 0o600);
     try {
-      fs.writeFileSync(tmp, JSON.stringify({ ...data, id: candidate, time: Date.now() }, null, 2), { mode: 0o600 });
-      // link, not rename: link fails when the target exists, so the collision check
-      // still works, and the file appears complete or not at all
-      fs.linkSync(tmp, target);
-      fs.unlinkSync(tmp);
-      return candidate;
-    } catch (err) {
-      try { fs.unlinkSync(tmp); } catch {}
-      if (err?.code !== 'EEXIST') throw err;
-    }
+      try { fs.writeFileSync(fd, JSON.stringify({ ...data, id, time: Date.now() }, null, 2)); }
+      finally { fs.closeSync(fd); }
+      if (updating) fs.renameSync(tmp, target);
+      else {
+        try { fs.linkSync(tmp, target); }
+        catch (err) { if (err.code === 'EEXIST') continue; throw err; }
+      }
+      return id;
+    } finally { fs.rmSync(tmp, { force: true }); }
   }
-  return id;
+  throw new Error('No free session ID; checkpoint not saved.');
 }
 
 // /clear used to empty the chat while the saved file kept every turn, which

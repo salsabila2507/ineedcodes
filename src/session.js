@@ -474,6 +474,16 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   };
   const say = TUI ? lines => tuiPrint(lines) : lines => plainSay(lines);
 
+  function checkpoint(warn = say) {
+    try {
+      sessionId = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, history });
+      return sessionId;
+    } catch (err) {
+      warn(yellow('Session not saved: ' + err.message));
+      return null;
+    }
+  }
+
   function doExit() {
     closed = true;
     // an agent started for an ACP model outlives no session
@@ -484,7 +494,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     // save whatever happened and hand back the resume code
     let code = null;
     if (history.length) {
-      try { code = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, history }); } catch {}
+      code = checkpoint(console.error);
     }
     console.log(dim('Goodbye.'));
     if (code) {
@@ -962,7 +972,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       const cop = new AbortController(); activeOp = cop;
       try { history = await compactHistory(state, history, { onNote: n => say(T.muted('  ◇ ' + n)), signal: cop.signal }); } catch {}
       finally { if (activeOp === cop) activeOp = null; }
-      try { sessionId = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, history }); } catch {}
+      checkpoint();
       if (res.aborted) {
         if (res.stopReason === 'budget') {
           say(T.warning('  ■ Out of token budget') + T.muted(' - stopped before the task finished, so the bill stays bounded.'));
@@ -1000,7 +1010,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       stopSpinner();
       stopWork();
       history = pushTurn(history, input, { answer: '(task failed: ' + err.message + ')' });
-      try { sessionId = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, history }); } catch {}
+      checkpoint();
       say(T.error('  ✗ ' + err.message) + T.muted('  context kept.'));
       if (err.partial?.changed?.length) say('  ' + T.muted('files already changed: ') + T.text(err.partial.changed.join(', ')));
       if (err.partial?.ran?.length) say('  ' + T.muted(`commands already run: ${err.partial.ran.length}`) + T.muted(' (last: ') + T.text(trunc(String(err.partial.ran[err.partial.ran.length - 1]), 60)) + T.muted(')'));
@@ -1826,7 +1836,8 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       pendingAnswers.length = 0;
       let code = null;
       if (history.length) {
-        try { code = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, history }); } catch {}
+        code = checkpoint();
+        if (!code) return;
       }
       history = [];
       sessionId = null;
