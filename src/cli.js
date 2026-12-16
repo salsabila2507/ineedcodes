@@ -26,6 +26,7 @@ ${bold('ineed')} ${dim(`v${VERSION}`)} - your terminal, now autonomous
   ${green('ineed "bikin halaman login"')}  ${dim('do one task, then exit')}
 
   ${bold('Dari luar terminal')}
+  ${green('ineed init')}                  ${dim('buat atau perbarui laporan AGENTS.md lokal')}
   ${green('ineed serve')}                 ${dim('HTTP API lokal untuk aplikasi (POST /task, GET /events)')}
   ${green('ineed telegram')}              ${dim('bot Telegram: kirim tugas dari chat')}
 
@@ -51,6 +52,18 @@ if (!(MAJOR >= 20)) {
   console.error(`ineed needs Node.js 20 or newer. You have ${process.versions.node}.`);
   console.error('Install a newer Node from https://nodejs.org and try again.');
   process.exit(1);
+}
+
+if (args.length === 1 && args[0] === 'init') {
+  const { runInit } = await import('./init.js');
+  try {
+    const r = runInit(process.cwd());
+    console.log(green(r.updated ? 'AGENTS.md updated.' : 'AGENTS.md created.'));
+  } catch (err) {
+    console.error(red(err.message));
+    process.exit(1);
+  }
+  process.exit(0);
 }
 
 // unlock: store a developer keyword locally so gated security skills can be revealed

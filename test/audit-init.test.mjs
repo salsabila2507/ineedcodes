@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { runInit } from '../src/init.js';
 
 const begin = '<!-- ineed:report begin -->';
@@ -60,3 +62,29 @@ test('ambiguous generated markers never trigger a guessed replacement', t => {
     assert.equal(fs.readFileSync(file, 'utf8'), source);
   }
 });
+
+for (const session of [false, true]) {
+  test(`${session ? '/init' : 'ineed init'} keeps the original across two command runs`, t => {
+    const { cwd, file } = project(t);
+    const env = { HOME: cwd, USERPROFILE: cwd, INEED_CONFIG_DIR: path.join(cwd, '.cfg'), NO_COLOR: '1' };
+    if (session) {
+      fs.mkdirSync(env.INEED_CONFIG_DIR);
+      fs.writeFileSync(path.join(env.INEED_CONFIG_DIR, 'config.json'), JSON.stringify({ baseUrl: 'http://127.0.0.1:1', model: 'fixture' }));
+    }
+    const before = '# AGENTS.md\r\n\r\nUse only fixture data.  \r\n';
+    fs.writeFileSync(file, before);
+    let previous;
+    for (let round = 0; round < 2; round++) {
+      const r = spawnSync(process.execPath, [fileURLToPath(new URL('../src/cli.js', import.meta.url)), ...(session ? [] : ['init'])], {
+        cwd, env, encoding: 'utf8', input: session ? '/init\n/exit\n' : '', timeout: 5000
+      });
+      assert.ifError(r.error);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /AGENTS.md updated/);
+      const saved = fs.readFileSync(file, 'utf8');
+      assert.ok(saved.startsWith(before));
+      if (previous) assert.equal(saved, previous);
+      previous = saved;
+    }
+  });
+}
