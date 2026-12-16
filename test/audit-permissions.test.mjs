@@ -32,7 +32,7 @@ if (process.argv[2] === 'session') {
   };
   const { startSession } = await import('../src/session.js');
   await startSession({ baseUrl: 'http://fixture.invalid/v1', model: 'fixture', apiKey: 'fixture', stream: false,
-    memory: false, humanize: false, mcp: true, tui: process.argv[3] === 'tui' });
+    memory: false, humanize: false, mcp: process.argv[4] === 'mcp', tui: process.argv[3] === 'tui' });
   process.stdin.on('data', chunk => { if (String(chunk) === 'y') process.send({ kind: 'partial' }); });
   process.send({ kind: 'ready' });
 } else {
@@ -59,16 +59,21 @@ if (process.argv[2] === 'session') {
     } finally { rl.close(); }
   });
 
-  async function session(t, mode = 'plain') {
+  async function session(t, mode = 'plain', mcpEnabled = false) {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'permission-'));
     const mcp = path.join(cwd, 'mcp.json');
     fs.writeFileSync(mcp, JSON.stringify({ fixture: { command: process.execPath, args: [fixture('mini-mcp.mjs')] } }));
-    const child = fork(file, ['session', mode], { cwd, silent: true, execArgv: [], env: {
+    const child = fork(file, ['session', mode, mcpEnabled ? 'mcp' : 'files'], { cwd, silent: true, execArgv: [], env: {
       HOME: cwd, USERPROFILE: cwd, INEED_CONFIG_DIR: cwd, INEED_MCP_CONFIG: mcp,
       TERM: 'xterm', NO_COLOR: mode === 'tui' ? '0' : '1'
     } });
     const closed = once(child, 'close');
-    t.after(async () => { child.kill(); await closed; fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 12, retryDelay: 50 }); });
+    t.after(async () => {
+      child.stdin.end('/exit' + (mode === 'tui' ? '\r' : '\n'));
+      const timer = setTimeout(() => child.kill(), 1500);
+      try { await closed; } finally { clearTimeout(timer); }
+      fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 12, retryDelay: 50 });
+    });
     let output = '', cursor = 0;
     child.stdout.setEncoding('utf8').on('data', s => { output += s; });
     child.stderr.setEncoding('utf8').on('data', s => { output += s; });
@@ -126,7 +131,7 @@ if (process.argv[2] === 'session') {
 
   for (const [tool, reset] of [['write_file', '/perm safe'], ['mcp_fixture_echo', '/perm shell ask'], ['write_file', '/config edit ask']]) {
     test(`${reset} revokes an active ${tool} grant`, { timeout: 8000 }, async t => {
-      const s = await session(t);
+      const s = await session(t, 'plain', tool.startsWith('mcp'));
       const call = () => s.child.send({ tool, args: tool === 'write_file' ? { path: 'out.txt', content: 'ok' } : { message: 'hello' } });
       await s.start(); call(); await s.see(prompt);
       const granted = s.message(); s.line('a');
