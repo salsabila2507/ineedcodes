@@ -36,6 +36,29 @@ if (process.argv[2] === 'session') {
   process.stdin.on('data', chunk => { if (String(chunk) === 'y') process.send({ kind: 'partial' }); });
   process.send({ kind: 'ready' });
 } else {
+  test('input: fresh questions ignore queued lines and stop with their request', async () => {
+    const { PassThrough } = await import('node:stream');
+    const { createInterface } = await import('node:readline');
+    const { makeInput } = await import('../src/ui.js');
+    const input = new PassThrough();
+    const rl = createInterface({ input });
+    const ask = makeInput(rl);
+    try {
+      input.write('y\n');
+      const opts = { fresh: true, onEof: 'n' };
+      const ctrl = new AbortController();
+      const first = ask('Sample A?', { ...opts, signal: ctrl.signal });
+      ctrl.abort();
+      assert.equal(await first, 'n');
+      const second = ask('Sample B?', opts);
+      input.write('n\ny\n');
+      assert.equal(await second, 'n');
+      const third = ask('Sample C?', opts);
+      input.end();
+      assert.equal(await third, 'n');
+    } finally { rl.close(); }
+  });
+
   async function session(t, mode = 'plain') {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'permission-'));
     const mcp = path.join(cwd, 'mcp.json');

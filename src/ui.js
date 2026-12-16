@@ -299,7 +299,8 @@ export function makeInput(rl, onLine, onPending = null) {
   let pending = null;
   let freshPending = false;
   let dataBatch = 0;
-  rl.input?.prependListener('data', () => { dataBatch++; });
+  const countBatch = () => { dataBatch++; };
+  rl.input?.prependListener('data', countBatch);
   let closed = false;
   const queue = [];
   const CANCEL = Symbol('sigint');
@@ -330,6 +331,7 @@ export function makeInput(rl, onLine, onPending = null) {
     queue.push(l);
   });
   rl.on('close', () => {
+    rl.input?.removeListener('data', countBatch);
     closed = true;
     if (pending) { const r = pending; pending = null; r(EOF); }
   });
@@ -341,7 +343,8 @@ export function makeInput(rl, onLine, onPending = null) {
     if (pending) { const r = pending; pending = null; r(CANCEL); }
   });
 
-  const ask = (q, { secret = false, fresh = false, onEof = '' } = {}) => new Promise((res, rej) => {
+  const ask = (q, { secret = false, fresh = false, onEof = '', signal } = {}) => new Promise((res, rej) => {
+    if (signal?.aborted) return res(onEof);
     if (pending) return rej(Object.assign(new Error('Another question is pending.'), { aborted: true }));
     const batchAtPrompt = dataBatch;
     const partialAtPrompt = fresh && Boolean(rl.terminal ? rl.line : rl._line_buffer);
@@ -352,18 +355,27 @@ export function makeInput(rl, onLine, onPending = null) {
       rl._writeToOutput = () => {}; // hide keystrokes while the user types
     }
     let wasPending = false;
+    const abort = () => { if (pending === deliver) { pending = null; deliver(EOF); } };
     const deliver = v => {
+      signal?.removeEventListener('abort', abort);
       freshPending = false;
       if (prevEcho) rl._writeToOutput = prevEcho;
       else if (secret) delete rl._writeToOutput;
       if (secret) process.stdout.write('\n');
       if (wasPending) { wasPending = false; onPending?.(false); }
       if (v === CANCEL) rej(Object.assign(new Error('Cancelled.'), { aborted: true }));
-      else res(v === EOF || (fresh && (partialAtPrompt || dataBatch === batchAtPrompt || rl.input?.readableEnded)) ? onEof : v);
+      else {
+        const stale = fresh && (partialAtPrompt || dataBatch === batchAtPrompt || rl.input?.readableEnded);
+        res(v === EOF || stale ? onEof : v);
+      }
     };
     if (!fresh && queue.length > 0) deliver(queue.shift());
     else if (closed) deliver(EOF);
-    else { pending = deliver; freshPending = fresh; wasPending = true; onPending?.(true); }
+    else {
+      pending = deliver; freshPending = fresh; wasPending = true;
+      signal?.addEventListener('abort', abort, { once: true });
+      onPending?.(true);
+    }
   });
 
   // push a line as if typed: lands on a pending question, or waits in the queue

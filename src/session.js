@@ -933,7 +933,9 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         const overwrites = (name === 'write_file' || name === 'copy_file' || name === 'move_file') && input2?.path
           && fs.existsSync(path.resolve(process.cwd(), String(input2.path))) ? T.warning('  (overwrites an existing file)') : '';
         say(T.warning('  ⚠ approval needed') + ' ' + T.command(name) + (detail ? T.muted(' ' + detail) : '') + overwrites);
-        const a = await ask('     [y] once (Enter) · [a] this session · [s] always (save) · [n] no: ', { fresh: true, onEof: 'n' });
+        const a = await ask('     [y] once (Enter) · [a] this session · [s] always (save) · [n] no: ', {
+          fresh: true, onEof: 'n', signal: activeRun?.signal
+        });
         const c = a.trim().toLowerCase();
         if (c === 's' || c === 'save' || c === 'simpan') {
           setPermissions(state, approved, { [permissionKeys[cat]]: 'allow' });
