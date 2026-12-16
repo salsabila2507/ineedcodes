@@ -197,6 +197,21 @@ export class McpManager {
         });
       }
     }
+    const reserved = new Set(out.map(t => t.name));
+    const counts = new Map();
+    const key = t => JSON.stringify([t.mcp.server, t.mcp.tool]);
+    for (const t of [...out].sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0)) {
+      const base = t.name;
+      let n = counts.get(base) ?? 0;
+      if (n > 0) {
+        do {
+          const suffix = `_${++n}`;
+          t.name = base.slice(0, 64 - suffix.length) + suffix;
+        } while (reserved.has(t.name));
+        reserved.add(t.name);
+      }
+      counts.set(base, n || 1);
+    }
     return out;
   }
 
