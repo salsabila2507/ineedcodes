@@ -114,6 +114,7 @@ if (args[0] === 'skills-sync') {
     process.exit(1);
   }
   console.log(green(`Synced ${r.copied} skill(s) to ${r.dest}.`));
+  if (r.warning) console.error(yellow(r.warning));
   console.log(dim('  from ' + r.repo + (r.commit ? ' @ ' + r.commit : '')));
   if (r.added?.length) console.log(dim('  added: ' + r.added.join(', ')));
   if (r.replaced?.length) console.log(yellow('  replaced existing: ' + r.replaced.join(', ')));

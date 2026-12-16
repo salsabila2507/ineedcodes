@@ -88,6 +88,7 @@ export function skillsSync(opts = {}) {
     verifyManifest(src, skills);
     fs.mkdirSync(CONFIG_DIR, { recursive: true });
     const stage = fs.mkdtempSync(path.join(CONFIG_DIR, '.skill-stage-'));
+    let committed;
     try {
       for (const e of skills) fs.cpSync(path.join(src, e.name), path.join(stage, e.name), { recursive: true, force: false, errorOnExist: true });
       const manifest = path.join(src, 'manifest.json');
@@ -128,8 +129,12 @@ export function skillsSync(opts = {}) {
         }
         throw err;
       }
-      return { ok: true, copied: added.length, dest, repo, commit, added, replaced: [] };
-    } finally { fs.rmSync(stage, { recursive: true, force: true }); }
+      committed = { ok: true, copied: added.length, dest, repo, commit, added, replaced: [] };
+      return committed;
+    } finally {
+      try { fs.rmSync(stage, { recursive: true, force: true, maxRetries: 3 }); }
+      catch { if (committed) committed.warning = 'Installed successfully; staging cleanup incomplete: ' + stage; }
+    }
   } catch (err) {
     return { ok: false, error: 'sync failed: ' + err.message };
   } finally {

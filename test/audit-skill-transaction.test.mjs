@@ -83,6 +83,16 @@ test('a failed import leaves neither partial skills nor changes to personal byte
     assert.deepEqual(fs.readdirSync(dest), ['personal.txt']);
     assert.deepEqual(fs.readFileSync(path.join(dest, 'personal.txt')), keep);
   } finally { failPublish.mock.restore(); syncBuiltinESMExports(); }
-  assert.equal(run().ok, true);
+  const rm = fs.rmSync;
+  const cleanup = t.mock.method(fs, 'rmSync', (target, ...args) => {
+    if (path.basename(target).startsWith('.skill-stage-')) throw Object.assign(new Error('fixture cleanup busy'), { code: 'EBUSY' });
+    return rm(target, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = run();
+    assert.equal(result.ok, true, result.error);
+    assert.match(result.warning, /cleanup/);
+  } finally { cleanup.mock.restore(); syncBuiltinESMExports(); }
   for (const file of Object.keys(inventory)) assert.equal(digest(fs.readFileSync(path.join(dest, file))), inventory[file]);
 });
