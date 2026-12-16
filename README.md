@@ -351,6 +351,8 @@ Instructions for the agent go here.
 
 Project skills override global ones with the same name. List them with `/skills`.
 
+Global skills without an explicit visibility marker are treated as gated. For a personal global skill you wrote and reviewed, use `gated: false` in its frontmatter to keep it visible. Project skills do not need this marker. A checkout does not automatically load the optional directory.
+
 #### Optional security pack
 
 An optional gated security / pentest skill pack lives in the source repository. It is **not** shipped
@@ -363,7 +365,7 @@ ineed unlock          # set your own keyword that reveals gated skills
 ```
 
 Mention that keyword in a task (or in `/skills`) to reveal them. Use only on
-systems you are authorized to test. See the [distribution notes in the source repository](https://github.com/salsabila2507/ineedcodes/blob/f564e44b115ee321198b01f466c0e9047b5051b6/optional/skills-security/README.md).
+systems you are authorized to test. Sync refuses empty sources, missing visibility metadata, and existing skill directories before copying. It does not update or delete existing skills. This preflight does not authenticate the source or guarantee rollback on an I/O failure. The legacy generator refuses its home-directory destination.
 
 ### Project instructions
 

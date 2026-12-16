@@ -12,11 +12,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { CONFIG_DIR } from './config.js';
-import { fileURLToPath } from 'node:url';
-import * as url from 'node:url';
-// The optional security pack lives outside the shipped tree and is never bundled in
-// the npm package. It is downloaded on request with `ineed skills-sync`.
-const PKG_SKILLS = path.join(path.dirname(url.fileURLToPath(import.meta.url)), '..', 'optional', 'skills-security');
+import * as os from 'node:os';
 
 const KEYWORD_FILE = path.join(CONFIG_DIR, 'keyword');
 
@@ -37,15 +33,16 @@ const BUILTIN = [
   }
 ];
 
-function parseFrontmatter(raw) {
+function parseFrontmatter(raw, scope) {
   // normalize CRLF (Windows checkouts keep SKILL.md portable) before parsing
   const m = String(raw).replace(/\r\n/g, '\n').match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
   if (!m) return null;
-  const meta = {};
+  const meta = Object.create(null);
   const lines = m[1].split('\n');
   for (let i = 0; i < lines.length; i++) {
     const kv = lines[i].match(/^(\w+):\s*(.*)$/);
-    if (!kv) continue;
+    if (!kv) { if (!lines[i].trim() || lines[i].trimStart().startsWith('#')) continue; return null; }
+    if (Object.hasOwn(meta, kv[1]) || (kv[1].toLowerCase() === 'gated' && kv[1] !== 'gated')) return null;
     // folded scalar (>-, >): join the indented continuation lines into one paragraph
     if (/^(description|summary)$/.test(kv[1]) && ['', '>-', '>', '|', '|-'].includes(kv[2])) {
       const parts = [];
@@ -60,25 +57,29 @@ function parseFrontmatter(raw) {
     }
     meta[kv[1]] = kv[2].trim();
   }
-  if (!meta.name) return null;
+  if (!meta.name || (meta.gated !== undefined && !['true', 'yes', 'false', 'no'].includes(meta.gated))) return null;
   return {
     name: meta.name,
     description: meta.description ?? '',
     tools: meta.tools ? meta.tools.split(',').map(s => s.trim()).filter(Boolean) : null,
-    gated: meta.gated === 'true' || meta.gated === 'yes',
+    gated: meta.gated === 'true' || meta.gated === 'yes' || (meta.gated === undefined && scope === 'global'),
     instructions: m[2].trim()
   };
 }
 
-function loadDir(dir, scope, out, forceGated = false) {
+function loadDir(dir, scope, out, unlocked) {
   let entries;
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  try {
+    if (!fs.lstatSync(dir).isDirectory()) return;
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch { return; }
   for (const e of entries) {
     if (!e.isDirectory()) continue;
     const file = path.join(dir, e.name, 'SKILL.md');
     try {
-      const parsed = parseFrontmatter(fs.readFileSync(file, 'utf8'));
-      if (parsed && !out.some(x => x.name === parsed.name)) out.push({ ...parsed, scope, gated: parsed.gated || forceGated });
+      if (!fs.lstatSync(file).isFile()) continue;
+      const parsed = parseFrontmatter(fs.readFileSync(file, 'utf8'), scope);
+      if (parsed && (!parsed.gated || unlocked) && !out.some(x => x.name === parsed.name)) out.push({ ...parsed, scope });
     } catch {}
   }
 }
@@ -92,12 +93,18 @@ function isUnlocked(objective) {
 
 export function listSkills(cwd, objective = '') {
   const out = [];
-  loadDir(path.join(cwd ?? process.cwd(), '.ineedcodes', 'skills'), 'project', out);
-  loadDir(path.join(CONFIG_DIR, 'skills'), 'global', out);
-  loadDir(PKG_SKILLS, 'gated', out, true);
+  const unlocked = isUnlocked(objective);
+  const projectConfig = path.join(cwd ?? process.cwd(), '.ineedcodes');
+  try {
+    const project = fs.realpathSync(projectConfig);
+    const roots = [CONFIG_DIR, path.join(os.homedir(), '.ineedcodes')];
+    if (fs.lstatSync(projectConfig).isDirectory() && !roots.some(dir => fs.existsSync(dir) && path.relative(project, fs.realpathSync(dir)) === '')) {
+      loadDir(path.join(project, 'skills'), 'project', out, unlocked);
+    }
+  } catch {}
+  loadDir(path.join(CONFIG_DIR, 'skills'), 'global', out, unlocked);
   for (const b of BUILTIN) if (!out.some(s => s.name === b.name)) out.push(b);
   // project > global > builtin: later entries lose to earlier ones with the same name
-  if (!isUnlocked(objective)) return out.filter(s => !s.gated);
   return out;
 }
 

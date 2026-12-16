@@ -1852,8 +1852,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       }
       // listing: once a keyword is configured (ineed unlock / INEED_DEV_KEYWORD),
       // /skills reveals gated skills. With no keyword, they stay hidden.
-      const objective = kw ? (input.includes(kw) ? input : kw) : input;
-      const all = listSkills(process.cwd(), objective);
+      const all = listSkills(process.cwd(), input);
       const gated = all.filter(x => x.gated).length;
       const open = all.filter(x => !x.gated);
       say(open.length ? open.map(s => `  ${cyan(s.name)} ${dim('(' + s.scope + ')')} ${s.description}`).join('\n') : yellow('No skills installed.'));

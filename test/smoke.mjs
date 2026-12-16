@@ -299,7 +299,7 @@ function mock(script) {
         }
         case 'gate': {
           const sys = String(msgs[0]?.content ?? '');
-          resp = reply(sys.includes('sqli-sql-injection') ? 'GATE-UNLOCKED' : 'GATE-LOCKED');
+          resp = reply(sys.includes('gated-note-fixture') ? 'GATE-UNLOCKED' : 'GATE-LOCKED');
           break;
         }
         case 'skill': {
@@ -1007,13 +1007,19 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   server.close();
 }
 
-// ── gated security skills: unlock only with the developer keyword ──
+function writeGatedNote(work) {
+  const dir = path.join(work, '.ineedcodes', 'skills', 'gated-note-fixture');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: gated-note-fixture\ngated: true\n---\nSort neutral notes.');
+}
+
+// ── local gated skills: unlock only with the developer keyword ──
 {
-  const { code, out } = await oneShot('gate', 'use the sqli-sql-injection skill ' + TEST_KEYWORD);
+  const { code, out } = await oneShot('gate', 'format notes ' + TEST_KEYWORD, {}, writeGatedNote);
   check('gated skills: developer keyword unlocks them', code === 0 && out.includes('GATE-UNLOCKED'), out.slice(-300));
 }
 {
-  const { code, out } = await oneShot('gate', 'use the sqli-sql-injection skill');
+  const { code, out } = await oneShot('gate', 'format notes', {}, writeGatedNote);
   check('gated skills: hidden without the keyword', code === 0 && out.includes('GATE-LOCKED'), out.slice(-300));
 }
 
@@ -1027,14 +1033,15 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   delete process.env.INEED_DEV_KEYWORD;
   try {
     // clear the module cache so CONFIG_DIR and env are re-read
-    const skillsUrl = new URL('../src/skills.js', import.meta.url).href;
+    const project = path.join(TMP, 'keyword-project');
+    writeGatedNote(project);
     // dynamic import of a fresh path query forces a re-eval in some runners;
     // here we just call the already-exported functions with env cleared
     const mod = await import('../src/skills.js');
     // with neither env nor keyword file, gated skills stay hidden
     check('gated skills: no default unlock phrase', mod.devKeyword() === '', mod.devKeyword());
-    const off = mod.listSkills(ROOT, 'just review the code please');
-    const stillOff = mod.listSkills(ROOT, 'take me to jungle and run the sqli skill');
+    const off = mod.listSkills(project, 'just review the code please');
+    const stillOff = mod.listSkills(project, 'format notes');
     check('gated skills: hidden without a configured keyword',
       !off.some(s => s.gated) && !stillOff.some(s => s.gated),
       'off=' + off.filter(s => s.gated).length + ' phrase=' + stillOff.filter(s => s.gated).length);
@@ -1043,8 +1050,8 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
     fs.writeFileSync(path.join(process.env.INEED_CONFIG_DIR, 'keyword'), 'custom-kw-xyz', { mode: 0o600 });
     check('gated skills: configured keyword unlocks them',
       mod.devKeyword() === 'custom-kw-xyz'
-      && mod.listSkills(ROOT, 'secret custom-kw-xyz work').some(s => s.gated)
-      && !mod.listSkills(ROOT, 'no keyword here').some(s => s.gated),
+      && mod.listSkills(project, 'secret custom-kw-xyz work').some(s => s.gated)
+      && !mod.listSkills(project, 'no keyword here').some(s => s.gated),
       'kw=' + mod.devKeyword());
   } finally {
     if (prevCfg === undefined) delete process.env.INEED_CONFIG_DIR;

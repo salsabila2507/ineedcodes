@@ -8,7 +8,11 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 
 const SRC = '/tmp/ineed-skills-src';
-const OUT = path.join(process.env.HOME, '.ineedcodes', 'skills'); // global developer dir
+const OUT = path.join(os.homedir(), '.ineedcodes', 'skills');
+const relative = path.relative(os.homedir(), OUT);
+if (!relative || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative))) {
+  throw new Error('Refusing legacy home output: no verified staging manifest.');
+}
 const TIERS = new Set(); // name -> scope marker
 
 let made = 0;
