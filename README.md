@@ -367,7 +367,7 @@ ineed unlock          # set your own keyword that reveals gated skills
 ```
 
 Mention that keyword in a task (or in `/skills`) to reveal them. Use only on
-systems you are authorized to test. Sync refuses empty sources, missing visibility metadata, and existing skill directories before copying. It does not update or delete existing skills. This preflight does not authenticate the source or guarantee rollback on an I/O failure. The developer generator stages gated output outside HOME for inspection only; the output is not a verified distribution.
+systems you are authorized to test. Sync refuses empty sources, missing visibility metadata, and existing skill directories before copying. It does not update or delete existing skills. New files are staged privately and published without replacing existing files. If publication fails, rollback removes newly published, unchanged files. This is not a crash-atomic folder update. When supplied, a version-1 `manifest.json` must list every skill file with its SHA-256 digest; this checks completeness, not publisher authenticity. Legacy sources without a manifest lack this check. The developer generator stages gated output outside HOME for inspection only; its inspection-only manifest is rejected by sync.
 
 ### Project instructions
 

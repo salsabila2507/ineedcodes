@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 import { CONFIG_DIR } from './config.js';
 
 const DEFAULT_REPO = 'https://github.com/salsabila2507/ineedcodes.git';
@@ -28,6 +29,31 @@ function metadataOK(dir) {
 function onlyRegularFiles(dir) {
   return fs.readdirSync(dir, { withFileTypes: true }).every(e =>
     e.isFile() || (e.isDirectory() && onlyRegularFiles(path.join(dir, e.name))));
+}
+
+function verifyManifest(src, skills) {
+  const file = path.join(src, 'manifest.json');
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return; // Existing Git sources can lack a separate release manifest.
+  if (!stat.isFile() || stat.size > 1_000_000) throw new Error('invalid manifest');
+  const { version, files, inspectionOnly } = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (inspectionOnly === true) throw new Error('inspection-only manifest cannot be installed');
+  if (version !== 1 || !files || typeof files !== 'object' || Array.isArray(files)) throw new Error('invalid manifest');
+  const expected = new Map(Object.entries(files));
+  const verify = prefix => {
+    for (const e of fs.readdirSync(path.join(src, prefix), { withFileTypes: true })) {
+      const key = `${prefix}/${e.name}`;
+      if (e.isDirectory()) verify(key);
+      else {
+        if (!e.isFile() || !expected.has(key) || createHash('sha256').update(fs.readFileSync(path.join(src, key))).digest('hex') !== expected.get(key)) {
+          throw new Error('file does not match manifest: ' + key);
+        }
+        expected.delete(key);
+      }
+    }
+  };
+  for (const e of skills) verify(e.name);
+  if (expected.size) throw new Error('manifest references files missing from staging');
 }
 
 export function skillsSync(opts = {}) {
@@ -59,19 +85,51 @@ export function skillsSync(opts = {}) {
       if (!metadataOK(dir) || !onlyRegularFiles(dir)) return { ok: false, error: 'invalid skill files or missing visibility metadata' };
       if (fs.lstatSync(path.join(dest, e.name), { throwIfNoEntry: false })) return { ok: false, error: 'existing skill has no verified ownership: ' + e.name };
     }
-    fs.mkdirSync(dest, { recursive: true });
-    let copied = 0;
-    const added = [];
-    for (const e of skills) {
-      fs.mkdirSync(path.join(dest, e.name));
-      added.push(e.name);
-      const from = path.join(src, e.name), to = path.join(dest, e.name);
-      for (const entry of fs.readdirSync(from)) {
-        fs.cpSync(path.join(from, entry), path.join(to, entry), { recursive: true, force: false, errorOnExist: true });
+    verifyManifest(src, skills);
+    fs.mkdirSync(CONFIG_DIR, { recursive: true });
+    const stage = fs.mkdtempSync(path.join(CONFIG_DIR, '.skill-stage-'));
+    try {
+      for (const e of skills) fs.cpSync(path.join(src, e.name), path.join(stage, e.name), { recursive: true, force: false, errorOnExist: true });
+      const manifest = path.join(src, 'manifest.json');
+      if (fs.existsSync(manifest)) fs.copyFileSync(manifest, path.join(stage, 'manifest.json'));
+      verifyManifest(stage, skills);
+      fs.mkdirSync(dest, { recursive: true });
+      const added = [], published = [];
+      try {
+        const publish = (from, to) => {
+          for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+            const source = path.join(from, entry.name), target = path.join(to, entry.name);
+            if (entry.isDirectory()) {
+              fs.mkdirSync(target);
+              published.push({ target, dir: true });
+              publish(source, target);
+            } else {
+              const hash = createHash('sha256').update(fs.readFileSync(source)).digest('hex');
+              fs.linkSync(source, target);
+              published.push({ target, source, hash });
+            }
+          }
+        };
+        for (const e of skills) {
+          const target = path.join(dest, e.name);
+          fs.mkdirSync(target);
+          published.push({ target, dir: true });
+          added.push(e.name);
+          publish(path.join(stage, e.name), target);
+        }
+      } catch (err) {
+        for (const { target, source, hash, dir } of published.reverse()) {
+          try {
+            if (dir) { fs.rmdirSync(target); continue; }
+            const original = fs.statSync(source, { bigint: true }), current = fs.lstatSync(target, { bigint: true });
+            if (original.dev === current.dev && original.ino === current.ino && current.isFile()
+                && createHash('sha256').update(fs.readFileSync(target)).digest('hex') === hash) fs.unlinkSync(target);
+          } catch {}
+        }
+        throw err;
       }
-      copied++;
-    }
-    return { ok: true, copied, dest, repo, commit, added, replaced: [] };
+      return { ok: true, copied: added.length, dest, repo, commit, added, replaced: [] };
+    } finally { fs.rmSync(stage, { recursive: true, force: true }); }
   } catch (err) {
     return { ok: false, error: 'sync failed: ' + err.message };
   } finally {

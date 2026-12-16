@@ -15,6 +15,7 @@ if (!relative || (!relative.startsWith('..' + path.sep) && relative !== '..' && 
   throw new Error('Refusing legacy home output: select a temporary directory outside HOME.');
 }
 const OUT = fs.mkdtempSync(path.join(tmp, 'ineed-inspect-'));
+fs.writeFileSync(path.join(OUT, 'manifest.json'), JSON.stringify({ version: 1, inspectionOnly: true }) + '\n', { flag: 'wx', mode: 0o600 });
 const TIERS = new Set(); // name -> scope marker
 
 let made = 0;
