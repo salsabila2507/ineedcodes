@@ -16,7 +16,7 @@ const env = {
   LOCALAPPDATA: path.join(dir, 'AppData', 'Local'), INEED_CONFIG_DIR: path.join(dir, 'ineed'),
   GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(dir, 'gitconfig'), GIT_ALLOW_PROTOCOL: 'file',
   npm_config_offline: 'true', npm_config_ignore_scripts: 'true', npm_config_cache: path.join(dir, 'npm-cache'),
-  NODE_OPTIONS: `--require "${path.join(root, 'test/loopback-only.cjs')}"`,
+  NODE_OPTIONS: '--require ' + JSON.stringify(path.join(root, 'test/loopback-only.cjs').split(path.sep).join('/')),
 };
 for (const key of ['SystemRoot', 'WINDIR', 'PATHEXT', 'ComSpec', 'USERNAME', 'USER', 'LANG', 'LC_ALL', 'npm_execpath', 'FUZZ_REPORT', 'FUZZ_SEED', 'FUZZ_ITERATIONS', 'FUZZ_WORKERS']) {
   if (process.env[key]) env[key] = process.env[key];
