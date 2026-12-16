@@ -9,12 +9,12 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { clearConfig, normalize, saveConfig, addProvider, removeProvider, providerNames } from './config.js';
+import { normalize, saveConfig, addProvider, removeProvider, providerNames } from './config.js';
 import { switchProviderLive, isUnreachable, usesBuiltinGateway, recoveryPrompt } from './switch.js';
 import { runObjective, pushTurn, MAX_STEPS } from './agent.js';
 import { fetchModels, filterModels } from './provider.js';
 import { makeInput, bold, dim, red, green, yellow, cyan, gray, trunc, BANNER, logo, startSpinner, VERSION, userBlock, T, setTheme, getTheme, themeNames, bgOn, fgOn, fgOff, resetOff, screen, visLen, cpWidth } from './ui.js';
-import { wizard } from './wizard.js';
+import { wizard, confirmReset, setupAnswer } from './wizard.js';
 import { canPickInteractive, pickInteractive } from './picker.js';
 import { getMemoryProvider, ICMAdapter } from './memory.js';
 import { saveSession, listSessions, loadSession } from './sessions.js';
@@ -351,7 +351,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   let eofPending = false;
   let modelPickerLoading = false;
   const pumpHeld = () => {
-    if (ask.busy() || ask.held()) return;   // a question owns the next line
+    if (ask.busy() || ask.held() || setupActive) return;   // a question owns the next line
     const line = ask.peek();
     if (line == null) {
       if (eofPending && !busy) doExit();
@@ -734,22 +734,22 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   }
 
   async function addProviderFlow(name) {
-    name = String(name ?? '').trim() || (await ask('   provider name (e.g. openai, local): ')).trim();
-    if (!name) return false;
     const wasBusy = busy;
     busy = true;
     try {
       return await inPlainSetup(async () => {
+        name = String(name ?? '').trim() || (await setupAnswer(ask, '   provider name (e.g. openai, local): ')).trim();
+        if (!name) return false;
         say(dim(`   Setting up provider "${name}"...`));
-        const prof = await wizard(ask, { fromCommand: true, save: false });
+        const prof = await wizard(ask, { save: false });
         const next = addProvider(state, name, prof);
         if (!next) throw new Error('could not save the provider');
         Object.assign(state, normalize(next));   // addProvider already saved it
         say(green(`   Provider "${name}" saved and active.`) + T.muted('  ' + state.baseUrl + '  model: ' + state.model));
         return true;
       });
-    } catch {
-      say(red('   Setup aborted. Nothing changed.'));
+    } catch (err) {
+      say(red(err.aborted ? '   Setup aborted. Nothing changed.' : '   Could not save provider. Nothing changed.'));
       // a hidden key typed at a cancelled question stays in rl.line otherwise, and
       // the next Enter sends it as a task
       clearQuestionLine();
@@ -1957,7 +1957,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       // saved providers untouched
       busy = true;
       try {
-        const prof = await inPlainSetup(() => wizard(ask, { fromCommand: true, save: false }));
+        const prof = await inPlainSetup(() => wizard(ask, { save: false }));
         const next = addProvider(state, state.provider || 'default', prof);
         if (!next) throw new Error('could not save the provider');
         Object.assign(state, normalize(next));
@@ -1977,17 +1977,21 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       return afterTask();
     }
     if (input === '/reset') {
-      clearConfig();
-      say(dim('Config cleared. Running setup...'));
       busy = true;
       try {
-        const c = await wizard(ask, { fromCommand: true });
-        Object.assign(state, normalize(c));
-        mode = state.mode;
-        setTheme(state.theme);
-        say(green('Ready. ' + state.model));
-        if (TUI) layout();
-      } catch { return doExit(); }
+        const c = await inPlainSetup(async () => await confirmReset(ask) ? wizard(ask, { modelSuffix: '' }) : null);
+        if (c) {
+          Object.assign(state, c);
+          approved.clear();
+          mode = state.mode;
+          setTheme(state.theme);
+          say(green('Ready. ' + state.model));
+          if (TUI) layout();
+        } else say(dim('Cancelled. Nothing was deleted.'));
+      } catch (err) {
+        say(red(err.aborted ? 'Setup cancelled. Nothing changed.' : 'Could not save setup. Nothing changed.'));
+        clearQuestionLine();
+      }
       busy = false;
       return afterTask();
     }

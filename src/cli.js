@@ -36,7 +36,7 @@ ${bold('ineed')} ${dim(`v${VERSION}`)} - your terminal, now autonomous
 
   ${bold('Setup')}
   ${green('ineed provider')}              ${dim('pick a provider by number, switch API/key, add providers')}
-  ${green('ineed --reset')}               ${dim('HAPUS semua provider+key, lalu setup ulang')}
+  ${green('ineed --reset')}               ${dim('ganti semua provider dan pengaturan setelah setup selesai')}
 
   ${bold('Lainnya')}
   ${green('ineed --help, -h')}            ${dim('lihat bantuan ini')}
@@ -514,14 +514,14 @@ if (args[0] === 'provider') {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     const ask = makeInput(rl);
     try {
-      const prof = await wizard(ask, { fromCommand: true, save: false });
+      const prof = await wizard(ask, { save: false });
       rl.close();
       const next = addProvider(cfg, name, prof);
       if (!next) { console.error(red('Could not save that provider.')); process.exit(1); }
       console.log(green('Provider "' + name + '" saved and active.') + dim('  ' + next.baseUrl + '  model: ' + next.model + aliasNote(next.modelAlias)));
-    } catch {
+    } catch (err) {
       rl.close();
-      console.error(red('Aborted. Nothing saved.'));
+      console.error(red(err.aborted ? 'Aborted. Nothing saved.' : 'Could not save provider. Nothing changed.'));
       process.exit(1);
     }
     process.exit(0);
@@ -663,29 +663,13 @@ if (args.length > 0 && !['--reset', '--resume', '-r'].includes(args[0])) {
   // interactive session or setup
   const readline = await import('node:readline');
   const { makeInput } = await import('./ui.js');
-  const { wizard } = await import('./wizard.js');
-  const { clearConfig } = await import('./config.js');
-
-  if (args[0] === '--reset') {
-    // this wipes every saved provider and API key, so ask first
-    const { CONFIG_FILE } = await import('./config.js');
-    if (fs.existsSync(CONFIG_FILE)) {
-      const rl0 = readline.createInterface({ input: process.stdin, output: process.stdout });
-      const ask0 = makeInput(rl0);
-      const a = (await ask0('\nERASE every saved provider and API key? [y/N] ')).trim().toLowerCase();
-      rl0.close();
-      if (a !== 'y' && a !== 'yes') {
-        console.log(dim('Cancelled. Nothing was deleted.'));
-        process.exit(0);
-      }
-    }
-    clearConfig();
-    console.log(dim('Setup cleared. Let\'s set it up again.'));
-  }
+  const { wizard, confirmReset } = await import('./wizard.js');
+  const { CONFIG_FILE } = await import('./config.js');
+  const reset = args[0] === '--reset';
 
   let cfg = loadConfig();
-  const fresh = !cfg;
-  if (!cfg) {
+  const fresh = reset || !cfg;
+  if (fresh) {
     if (!process.stdin.isTTY) {
       // no terminal to type into: say what is happening, and let the wizard
       // abort cleanly on EOF instead of hanging on a hidden prompt
@@ -695,7 +679,13 @@ if (args.length > 0 && !['--reset', '--resume', '-r'].includes(args[0])) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     const ask = makeInput(rl);
     try {
-      cfg = await wizard(ask);
+      if (reset && fs.existsSync(CONFIG_FILE) && !await confirmReset(ask)) {
+        console.log(dim('Cancelled. Nothing was deleted.'));
+        rl.close();
+        process.exit(0);
+      }
+      cfg = await wizard(ask, reset ? { modelSuffix: '' } : {});
+      if (reset) console.log(dim('Previous settings cleared.'));
     } catch (err) {
       if (err.aborted) {
         console.log(yellow('\nSetup cancelled - nothing was saved.'));

@@ -29,8 +29,7 @@ export const TEST_TIMEOUT_MS = 20_000;
 const testTimeoutMs = () => Number(process.env.INEED_TEST_TIMEOUT_MS) || TEST_TIMEOUT_MS;
 
 // run the test with a deadline, live elapsed seconds, and (on a terminal) a
-// key to skip it: s or Ctrl+C. Resolves { ok, reply, secs } | { timeout } |
-// { skipped } | { error }.
+// key to skip it: s. Ctrl+C cancels setup rather than committing a profile.
 export async function timedTest(cfg, { timeoutMs = testTimeoutMs(), interactive = canPickInteractive() } = {}) {
   const ctrl = new AbortController();
   let why = '';
@@ -45,14 +44,17 @@ export async function timedTest(cfg, { timeoutMs = testTimeoutMs(), interactive 
   }
   const restoreKeys = interactive
     ? takeKeys((str, key) => {
-        if ((key.ctrl && key.name === 'c') || str === 's' || str === 'S') { why = 'skip'; ctrl.abort('skip'); }
+        if (key.ctrl && key.name === 'c') { why = 'cancel'; ctrl.abort('cancel'); }
+        else if (str === 's' || str === 'S') { why = 'skip'; ctrl.abort('skip'); }
       })
     : null;
   try {
     const reply = await testConnection(cfg, ctrl.signal);
+    if (why === 'cancel') throw cancelled();
     if (why) return why === 'skip' ? { skipped: true } : { timeout: true, secs: secs() };
     return { ok: true, reply, secs: secs() };
   } catch (error) {
+    if (why === 'cancel') throw cancelled();
     if (why === 'timeout') return { timeout: true, secs: secs() };
     if (why === 'skip') return { skipped: true };
     return { error };
@@ -72,25 +74,36 @@ async function pickModelInteractive(models, initialId) {
   return r.value ? String(r.value) : '';
 }
 
-export async function wizard(askIn, { fromCommand = false, save = true, modelSuffix = (loadConfig() ?? {}).modelSuffix ?? '' } = {}) {
+const cancelled = () => Object.assign(new Error('Setup cancelled. Nothing changed.'), { aborted: true });
+
+export async function confirmReset(ask) {
+  // Let readline queue the rest of the burst that submitted /reset before
+  // asking for fresh consent. A pasted second line is not a confirmation.
+  await new Promise(resolve => setImmediate(resolve));
+  while (ask.take() != null) { /* discard stale answers; never dispatch them as tasks */ }
+  const answer = await ask('Replace ALL saved providers and settings after setup succeeds? [y/N] ', { fresh: true, onEof: 'n' });
+  return /^y(es)?$/i.test(answer.trim());
+}
+
+export async function setupAnswer(askIn, prompt, opts = {}) {
   // Every question goes through this: "q" cancels the whole setup, and a session
   // command typed here is refused instead of being stored as a value. Without it a
   // typo left the wizard looking frozen, or saved "/exit" as an API key.
-  const ask = async (prompt, opts = {}) => {
-    for (;;) {
-      const answer = await askIn(prompt, opts);
-      const value = String(answer ?? '').trim();
-      if (/^(q|quit|exit|batal|cancel|\/cancel|\/exit|\/quit)$/i.test(value)) {
-        throw Object.assign(new Error('Setup cancelled. Nothing changed.'), { aborted: true });
-      }
-      if (value.startsWith('/') && !opts.allowSlash) {
-        console.log(red('   "' + value + '" is a command for inside a session, not an answer here.'));
-        console.log(dim('   Type the value, press Enter for the default, or q to cancel.'));
-        continue;
-      }
-      return answer;
+  for (;;) {
+    const answer = await askIn(prompt, { ...opts, onEof: null });
+    const value = String(answer ?? '').trim();
+    if (answer == null || /^(q|quit|exit|batal|cancel|\/cancel|\/exit|\/quit)$/i.test(value)) throw cancelled();
+    if (value.startsWith('/') && !opts.allowSlash) {
+      console.log(red('   A session command is not an answer here.'));
+      console.log(dim('   Type the value, press Enter for the default, or q to cancel.'));
+      continue;
     }
-  };
+    return answer;
+  }
+}
+
+export async function wizard(askIn, { save = true, modelSuffix = (loadConfig() ?? {}).modelSuffix ?? '' } = {}) {
+  const ask = (q, opts) => setupAnswer(askIn, q, opts);
   // the saved model-list filter decides what this wizard shows, never what counts
   // as a valid model: a typed id is still accepted as-is
   const shownModels = list => filterModels(list, modelSuffix);

@@ -269,7 +269,3 @@ export function removeProvider(cfg, name) {
   const p = providers[provider] ?? { baseUrl: '', apiKey: '', model: '', modelAlias: '' };
   return saveConfig(normalize({ ...cfg, providers, provider, baseUrl: p.baseUrl, apiKey: p.apiKey, model: p.model, modelAlias: p.modelAlias }));
 }
-
-export function clearConfig() {
-  try { fs.unlinkSync(CONFIG_FILE); } catch {}
-}
