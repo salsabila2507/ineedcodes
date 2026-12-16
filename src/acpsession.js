@@ -5,7 +5,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { detect, findAgent, connect, describeUpdate, AUTH_REQUIRED } from './acp.js';
+import { detect, findAgent, connect, handshake, describeUpdate, AUTH_REQUIRED } from './acp.js';
 import { spawnSync } from 'node:child_process';
 
 const configDir = () => process.env.INEED_CONFIG_DIR || path.join(os.homedir(), '.ineedcodes');
@@ -47,15 +47,11 @@ export async function catalogFor(agentId, { cwd = process.cwd(), fresh = false }
   let session = null;
   // a slow or hung agent must not hold the model picker open forever, and the
   // connection that lands after the timeout must not survive as an orphan
-  const attempt = connect({ command: where.command, args: agent.args, cwd });
   // the model list is a nicety: an agent that is slow to answer must not hold
   // /model for eight seconds, so this probe is shorter than a real turn
   const probeMs = Number(process.env.INEED_ACP_PROBE_MS) || 3500;
-  const timer = new Promise(resolve => setTimeout(() => resolve(null), probeMs));
   try {
-    session = await Promise.race([attempt, timer]);
-    if (!session) attempt.then(late => late?.agent?.stop()).catch(() => {});
-    if (!session) return null;
+    session = await connect({ command: where.command, args: agent.args, cwd, signal: AbortSignal.timeout(probeMs) });
     const option = (session.agent.configOptions ?? []).find(o => o.category === 'model') ?? null;
     const entry = {
       at: Date.now(),
@@ -94,9 +90,17 @@ export async function acpModels({ cwd = process.cwd(), fresh = false } = {}) {
 // a two-level walk answers anywhere else. Used to say what an agent changed.
 const SKIP = new Set(['node_modules', '.git', 'dist', 'build', '.cache', 'target', 'vendor']);
 
+function fingerprint(file) {
+  try {
+    const s = fs.lstatSync(file, { bigint: true });
+    return [s.mode, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':');
+  } catch { return 'missing'; }
+}
+
 function snapshot(cwd) {
-  const git = spawnSync('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd, encoding: 'utf8' });
+  const git = spawnSync('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.'], { cwd, encoding: 'utf8' });
   if (git.status === 0 && typeof git.stdout === 'string') {
+    const root = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8' }).stdout?.trimEnd() || cwd;
     const map = new Map();
     const records = git.stdout.split('\0');
     for (let i = 0; i < records.length; i++) {
@@ -107,7 +111,7 @@ function snapshot(cwd) {
       // a rename or a copy carries its source path as the next record: skip it,
       // or it is read as a file of its own
       if (status[0] === 'R' || status[0] === 'C') i++;
-      if (file) map.set(file, status);
+      if (file) map.set(file, status + ':' + fingerprint(path.join(root, file)));
     }
     return { kind: 'git', map };
   }
@@ -120,12 +124,7 @@ function snapshot(cwd) {
       if (SKIP.has(e.name)) continue;
       const full = path.join(dir, e.name);
       if (e.isDirectory()) walk(full, depth + 1);
-      else {
-        try {
-          const st = fs.statSync(full);
-          map.set(path.relative(cwd, full), st.size + ':' + st.mtimeMs);
-        } catch {}
-      }
+      else map.set(path.relative(cwd, full), fingerprint(full));
     }
   };
   walk(cwd, 0);
@@ -138,6 +137,7 @@ export function diffSnapshots(before, after, limit = 12) {
   for (const [file, mark] of after.map) {
     if (before.map.get(file) !== mark) out.push(file);
   }
+  for (const file of before.map.keys()) if (!after.map.has(file)) out.push(file);
   return out.slice(0, limit);
 }
 
@@ -187,7 +187,7 @@ let briefed = new Set();
 
 // A live agent keeps the handlers of whoever is driving the current turn, so a
 // second turn (or a fallback) is never served by the previous turn's closures.
-async function open(agent, cwd, model, { onUpdate, onPermission, env }) {
+async function open(agent, cwd, model, { onUpdate, onPermission, env, signal }) {
   const key = agent.id + '|' + model + '|' + cwd;
   const cached = live.get(key);
   if (cached) {
@@ -210,7 +210,7 @@ async function open(agent, cwd, model, { onUpdate, onPermission, env }) {
   }
   let connected;
   try {
-    connected = await connect({ command: where.command, args: agent.args, cwd, onUpdate: relay.onUpdate, onPermission: relay.onPermission, terminalAuth: false, env });
+    connected = await connect({ command: where.command, args: agent.args, cwd, onUpdate: relay.onUpdate, onPermission: relay.onPermission, terminalAuth: false, env, signal });
   } catch (err) {
     // inside a session there is no room for the pick-a-sign-in prompt, so name the
     // exact command that fixes it instead of the raw protocol error
@@ -234,7 +234,7 @@ async function open(agent, cwd, model, { onUpdate, onPermission, env }) {
     }
     if (option.currentValue !== model) {
       try {
-        await client.setConfig(option.id, model);
+        await handshake(client, () => client.setConfig(option.id, model), { signal });
       } catch (err) {
         client.stop();
         throw err;
@@ -292,19 +292,13 @@ async function attempt({ model, text, cwd, hooks, signal, history, env }) {
     const verdict = hooks.isAllowed?.(category) || await hooks.onApprove?.(category, title, {});
     return (verdict === true || verdict === 'always' ? once : reject)?.optionId ?? null;
   };
+  const stopped = () => ({ answer: answer.trim(), changed: [], ran: [], usage: null, aborted: true, stopReason: 'stopped' });
+  if (signal?.aborted) return stopped();
   const before = snapshot(cwd);
-  // the user can interrupt while the agent is still starting up: the listener is
-  // registered first, so that Ctrl+C during the handshake is not dropped
-  let opening = null;
-  const stopOpening = () => { try { opening?.stop(); } catch {} };
-  signal?.addEventListener('abort', stopOpening, { once: true });
-  const client = await open(agent, cwd, modelId, { onUpdate, onPermission, env })
-    .finally(() => signal?.removeEventListener('abort', stopOpening));
-  opening = client;
-  if (signal?.aborted) {
-    try { client.cancel(); } catch {}
-    return { answer: answer.trim(), changed: [], ran: [], usage: null, aborted: true, stopReason: 'stopped' };
-  }
+  let client;
+  try { client = await open(agent, cwd, modelId, { onUpdate, onPermission, env, signal }); }
+  catch (err) { if (signal?.aborted) return stopped(); throw err; }
+  if (signal?.aborted) return stopped();
   // the agent keeps its own conversation from here, so it is told the session's
   // story once, in a few lines, instead of being handed the whole transcript
   const brief = briefed.has(client) ? '' : briefFrom(history);
@@ -317,7 +311,8 @@ async function attempt({ model, text, cwd, hooks, signal, history, env }) {
   try {
     hooks.onText?.('');
     const res = await client.prompt(payload);
-    return { answer: answer.trim(), changed: diffSnapshots(before, snapshot(cwd)), ran: [], usage: null, stopReason: res?.stopReason ?? 'end_turn', touched };
+    const aborted = Boolean(signal?.aborted || res?.stopReason === 'cancelled');
+    return { answer: answer.trim(), changed: diffSnapshots(before, snapshot(cwd)), ran: [], usage: null, aborted, stopReason: aborted ? 'stopped' : res?.stopReason ?? 'end_turn', touched };
   } catch (err) {
     if (err && typeof err === 'object' && touched) err.touched = true;
     if (signal?.aborted || err?.code === 'cancelled') {
