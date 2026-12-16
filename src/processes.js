@@ -131,6 +131,8 @@ export function runProcTool(name, input, cwd = process.cwd()) {
           try { fs.accessSync(file + ext, fs.constants.X_OK); return fs.statSync(file + ext).isFile(); }
           catch { return false; }
         });
+      } else if (windows && /^(?:echo|cd|chdir|dir|type|set|ver)$/i.test(first)) {
+        found = true;
       } else {
         const which = windows ? path.join(process.env.SystemRoot, 'System32', 'where.exe') : 'which';
         found = spawnSync(which, [first], { cwd, stdio: 'ignore' }).status === 0;
