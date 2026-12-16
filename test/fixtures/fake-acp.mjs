@@ -115,7 +115,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
         sessionId: sid,
         toolCall: { toolCallId: 'call_1', title: toolTitle, kind: 'edit' },
         options: [
-          { optionId: 'ok-once', name: 'Allow once', kind: 'allow_once' },
+          ...(mode === 'always-only' ? [] : [{ optionId: 'ok-once', name: 'Allow once', kind: 'allow_once' }]),
           { optionId: 'ok-always', name: 'Always allow', kind: 'allow_always' },
           { optionId: 'no-once', name: 'Reject', kind: 'reject_once' }
         ]
