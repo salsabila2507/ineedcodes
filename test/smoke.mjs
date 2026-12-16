@@ -2202,13 +2202,14 @@ fs.rmSync(CFG, { recursive: true, force: true });
     { when: '', send: 'halo', immediate: true },
     { when: '[p] switch/add provider', send: 'p' },
     { when: 'Provider (1-', send: '1' },
+    { when: 'Task not forwarded', send: 'Fresh fixture note' },
     { when: 'Done', send: '/exit' }
   ] });
   const saved = JSON.parse(fs.readFileSync(path.join(CFG, 'config.json'), 'utf8'));
   check('recovery: prompt offers [p] switch/add provider', out.includes('[p] switch/add provider'), out.slice(-800));
   check('recovery: [p] lists other providers and add-new',
     out.includes('bagus') && out.includes('add a new provider'), out.slice(-800));
-  check('recovery: [p] switches and the task retries to Done',
+  check('recovery: [p] switches and only a fresh task runs',
     code === 0 && out.includes('Provider: bagus') && out.includes('Done') && saved.provider === 'bagus', out.slice(-800));
   server.close();
 }
@@ -2224,10 +2225,11 @@ fs.rmSync(CFG, { recursive: true, force: true });
     { when: 'Choice (Enter', send: `http://127.0.0.1:${port}/v1` },
     { when: 'API key', send: SECRET },
     { when: 'Model id', send: '' },
+    { when: 'Task not forwarded', send: 'Fresh fixture note' },
     { when: 'Done', send: '/exit' }
   ] });
   const saved = JSON.parse(fs.readFileSync(path.join(CFG, 'config.json'), 'utf8'));
-  check('recovery: [p] adds a new provider and retries to Done',
+  check('recovery: [p] adds a new provider and runs a fresh task',
     code === 0 && out.includes('Provider "mine" saved and active') && out.includes('Done')
     && saved.provider === 'mine' && saved.providers.mine.apiKey === SECRET && !!saved.providers.default, out.slice(-800));
   server.close();
@@ -2247,6 +2249,7 @@ fs.rmSync(CFG, { recursive: true, force: true });
     { when: '', send: 'halo', immediate: true },
     { when: '[p] switch/add provider', send: 'p' },
     { when: 'Provider (1-', send: 'hidup' },
+    { when: 'Task not forwarded', send: 'Fresh fixture note' },
     { when: 'Done', send: '/exit' }
   ] });
   check('recovery: unreachable shows a hint and leads with [p]',
