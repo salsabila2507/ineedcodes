@@ -341,6 +341,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   // a time. Nothing is dropped and nothing overtakes anything.
   let pumpingHeld = false;
   let eofPending = false;
+  let modelPickerLoading = false;
   const pumpHeld = () => {
     if (ask.busy() || ask.held()) return;   // a question owns the next line
     const line = ask.peek();
@@ -350,7 +351,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     }
     if (!handleRef) { setTimeout(pumpHeld, 30); return; }
     // while a task runs, a held line is a live steer and must not wait for it
-    if (busy) {
+    if (busy && !modelPickerLoading) {
       ask.take();
       void handleRef(line);
       pumpHeld();
@@ -541,9 +542,15 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     return options[n - 1].value;
   }
 
+  function saveSettings(patch) {
+    Object.assign(state, saveConfig({ ...state, ...patch }));
+    setPermissions(state, approved, patch);
+    mode = state.mode;
+    if (TUI) drawStatus();
+  }
+
   function applyModelSuffix(value) {
-    Object.assign(state, normalize({ ...state, modelSuffix: value }));
-    try { saveConfig(state); } catch {}
+    saveSettings({ modelSuffix: value });
     say(green('  ✓ ') + T.text(state.modelSuffix
       ? 'model list: only names ending with "' + state.modelSuffix + '"'
       : 'model list: all models') + T.muted('  pick one now: /model'));
@@ -558,6 +565,16 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   }
 
   async function pickModel() {
+    modelPickerLoading = true;
+    try { await pickCatalogModel(); }
+    finally {
+      // A choice typed while fetching a failed/empty catalog is not a task.
+      if (modelPickerLoading && ask.peek() != null && !ask.peek().startsWith('/')) ask.take();
+      modelPickerLoading = false;
+    }
+  }
+
+  async function pickCatalogModel() {
     let models = [];
     const op = new AbortController();
     activeOp = op;
@@ -616,6 +633,8 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     if (chosen === null) {
       // plain REPL: the numbered list must actually be visible to pick from
       ordered.forEach((m, i) => say(`   ${i + 1}. ${m}`));
+      if (ask.peek()?.startsWith('/')) return;
+      modelPickerLoading = false;
       const pick = await ask('   Model (number or full id, empty = keep current): ');
       const t = pick.trim();
       if (!t) return;
@@ -630,8 +649,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         return;
       }
     }
-    Object.assign(state, normalize({ ...state, model: chosen }));
-    try { saveConfig(state); } catch {}
+    saveSettings({ model: chosen });
     say(green('   Model: ' + state.model));
     if (TUI) drawStatus();
   }
@@ -1125,11 +1143,8 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     '/config': async () => {
       const allowText = v => v === 'allow' ? 'always allowed' : 'asks first';
       const save = (patch, msg) => {
-        setPermissions(state, approved, patch);
-        Object.assign(state, normalize({ ...state, ...patch }));
-        try { saveConfig(state); } catch {}
+        saveSettings(patch);
         say(green('  ✓ ') + T.text(msg));
-        if (TUI) drawStatus();
       };
       const permChoices = (category, what) => ({
         current: allowText(effective(category)),
@@ -1150,12 +1165,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
             { label: 'Build', hint: 'it creates and edits files for you', value: 'build', current: mode !== 'plan' },
             { label: 'Plan', hint: 'read only: it looks and suggests, changes nothing', value: 'plan', current: mode === 'plan' }
           ],
-          apply: v => {
-            mode = v;
-            Object.assign(state, normalize({ ...state, mode }));
-            say(green('  ✓ ') + T.text('mode: ' + (v === 'plan' ? 'plan (read only)' : 'build (can change files)')));
-            if (TUI) drawStatus();
-          }
+          apply: v => save({ mode: v }, 'mode: ' + (v === 'plan' ? 'plan (read only)' : 'build (can change files)'))
         },
         {
           label: 'Answer length', question: 'How long should answers be?',
@@ -1218,7 +1228,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       say(T.muted('  ── settings ──'));
       settings.forEach((s, i) => say('  ' + ((i + 1) + '. ' + s.label).padEnd(30) + T.text(s.current)));
       say('  ' + T.muted('provider  ') + T.text(state.provider || '(none)') + T.muted('   ' + state.baseUrl + '   change: /provider'));
-      say('  ' + T.muted('API key   ') + T.muted('saved, hidden'));
+      say('  ' + T.muted('API key   ') + T.muted(state.apiKey ? 'set, hidden' : 'not set'));
       const n = (await ask('  change what? (number, Enter to quit): ')).trim();
       if (!n) return;
       const s = settings[Number(n) - 1];
@@ -1227,9 +1237,8 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     },
     '/theme': async arg => {
       const apply = v => {
+        saveSettings({ theme: v });
         setTheme(v);
-        Object.assign(state, normalize({ ...state, theme: v }));
-        try { saveConfig(state); } catch {}
         say(green('  Theme: ' + v));
         if (TUI) { layout({ clear: true }); drawStatus(); }
       };
@@ -1332,12 +1341,15 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     if (input === '/help' || input === '?' || input === '/bantuan' || input === 'bantuan') return commands['/help']();
     if (input === '/clear' || input === '/cls' || input === 'cls') return commands['/clear']();
     if (input === '/theme' || input.startsWith('/theme ')) { busy = true; try { await commands['/theme'](input.slice(6).trim()); } finally { busy = false; } return afterTask(); }
+    if (/^\/(?:models?|reason)\s/.test(input)) {
+      const [command, ...args] = input.split(/\s+/);
+      return handleInner('/config ' + (command === '/reason' ? 'reasoning' : 'model') + ' ' + args.join(' '));
+    }
     if (input === '/config' || input === '/config show') { busy = true; try { await commands['/config'](''); } finally { busy = false; } return afterTask(); }
     if (input.startsWith('/config ')) {
       // /config <setting> <value>: change one setting and save
       const parts = input.slice(8).trim().split(/\s+/);
       const [setting, value] = parts;
-      const persist = () => { Object.assign(state, normalize({ ...state, mode })); saveConfig(state); if (TUI) drawStatus(); };
       if (setting === 'model') {
         // "/config model <id>" read as an instruction and did nothing but point at
         // /model; setting it directly is what the command promises
@@ -1345,37 +1357,36 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
           say(dim('  model: ') + bold(state.model) + dim('  set: /config model <id>  pick: /model'));
           return;
         }
-        Object.assign(state, normalize({ ...state, model: value }));
-        persist();
+        if (parts.length !== 2 || !/^[A-Za-z0-9._:/-]{1,120}$/.test(value)) { say(red('  usage: /config model <id>')); return; }
+        saveSettings({ model: value });
         say(green('  model: ' + state.model));
         return;
       }
       if (setting === 'mode') {
         if (!['build', 'plan'].includes(value)) { say(dim('  usage: /config mode build|plan')); return; }
-        Object.assign(state, normalize({ ...state, mode: value }));
-        mode = value;
-        persist();
+        saveSettings({ mode: value });
         say(green('  mode: ' + mode));
         return;
       }
-      if (setting === 'reasoning' && ['low', 'high'].includes(value)) { Object.assign(state, normalize({ ...state, reasoning: value })); persist(); say(green('  reasoning: ' + value)); return; }
-      if (setting === 'depth' && ['short', 'normal', 'deep'].includes(value)) { Object.assign(state, normalize({ ...state, explain: value })); persist(); say(green('  depth: ' + value)); return; }
-      if (setting === 'memory' && ['on', 'off'].includes(value)) { Object.assign(state, normalize({ ...state, memory: value === 'on' })); saveConfig(state); say(green('  memory: ' + value)); return; }
-      if (setting === 'humanizer' && ['on', 'off'].includes(value)) { Object.assign(state, normalize({ ...state, humanize: value === 'on' })); saveConfig(state); say(green('  humanizer: ' + value)); return; }
+      if (setting === 'reasoning') {
+        if (parts.length !== 2 || !['low', 'high'].includes(value)) { say(dim('  usage: /reason low|high')); return; }
+        saveSettings({ reasoning: value }); say(green('  reasoning: ' + value)); return;
+      }
+      if (setting === 'depth' && ['short', 'normal', 'deep'].includes(value)) { saveSettings({ explain: value }); say(green('  depth: ' + value)); return; }
+      if (setting === 'memory' && ['on', 'off'].includes(value)) { saveSettings({ memory: value === 'on' }); say(green('  memory: ' + value)); return; }
+      if (setting === 'humanizer' && ['on', 'off'].includes(value)) { saveSettings({ humanize: value === 'on' }); say(green('  humanizer: ' + value)); return; }
       if (setting === 'theme') {
         const want = String(value ?? '').toLowerCase();
         if (!themeNames().includes(want)) { say(red('  No theme named ' + (want || '(empty)') + '.') + dim('  themes: ' + themeNames().join(', '))); return; }
+        saveSettings({ theme: want });
         setTheme(want);
-        Object.assign(state, normalize({ ...state, theme: want }));
-        persist();
         say(green('  theme: ' + want));
         if (TUI) { layout({ clear: true }); drawStatus(); }
         return;
       }
-      if (Object.hasOwn(permissionKeys, setting) && ['allow', 'ask'].includes(value)) {
-        setPermissions(state, approved, { [permissionKeys[setting]]: value });
-        persist(); say(green('  ' + setting + ' perm: ' + value)); return;
-      }
+      if (setting === 'net' && ['allow', 'ask'].includes(value)) { saveSettings({ permNet: value }); say(green('  net perm: ' + value)); return; }
+      if (setting === 'edit' && ['allow', 'ask'].includes(value)) { saveSettings({ permEdit: value }); say(green('  edit perm: ' + value)); return; }
+      if (setting === 'shell' && ['allow', 'ask'].includes(value)) { saveSettings({ permShell: value }); say(green('  shell perm: ' + value)); return; }
       if (setting === 'models' || setting === 'modelsuffix') {
         const v = parts.slice(1).join(' ').trim();
         // with no value, report; clearing needs an explicit off/all/none
@@ -1387,17 +1398,21 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         applyModelSuffix(/^(off|all|none|-)$/i.test(v) ? '' : v);
         return;
       }
-      if (setting === 'searchurl') { Object.assign(state, normalize({ ...state, searchUrl: parts.slice(1).join(' ') })); persist(); say(green('  searchUrl set.')); return; }
+      if (setting === 'searchurl') {
+        if (!value) { say(dim('  searchUrl: ') + (state.searchUrl || 'off')); return; }
+        const searchUrl = parts.slice(1).join(' ');
+        saveSettings({ searchUrl: searchUrl.toLowerCase() === 'off' ? '' : searchUrl });
+        say(green(state.searchUrl ? '  searchUrl set.' : '  searchUrl off.')); return;
+      }
       if (setting === 'baseurl' || setting === 'url') {
         const url = parts.slice(1).join(' ').trim();
         if (!/^https?:\/\//.test(url)) { say(red('  base URL must start with http:// or https://')); return; }
-        Object.assign(state, normalize({ ...state, baseUrl: url }));
-        saveConfig(state);
+        saveSettings({ baseUrl: url });
         say(green('  base URL: ' + state.baseUrl) + T.muted('  (provider: ' + (state.provider || 'default') + ', model: ' + state.model + ')'));
         if (TUI) drawStatus();
         return;
       }
-      say(dim('  Settings: reasoning|depth|memory|humanizer|edit|shell|net|models|baseurl|searchurl <value> · providers via /provider · model via /model · mode via /plan /build'));
+      say(dim('  /config model|mode|reasoning|depth|memory|humanizer|edit|shell|net|theme|models|baseurl|searchurl <value>. Other settings: edit config.json.'));
       return;
     }
     if (input === '/config-menu') {
@@ -1511,11 +1526,10 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       if (pick) return handleInner(pick);
       return afterTask();
     }
-    if (input === '/plan') { mode = 'plan'; Object.assign(state, normalize({ ...state, mode })); say(yellow('Plan mode: read only.')); if (TUI) drawStatus(); return; }
-    if (input === '/build') { mode = 'build'; Object.assign(state, normalize({ ...state, mode })); say(green('Build mode: real changes.')); if (TUI) drawStatus(); return; }
+    if (input === '/plan') { saveSettings({ mode: 'plan' }); say(yellow('Plan mode: read only.')); return; }
+    if (input === '/build') { saveSettings({ mode: 'build' }); say(green('Build mode: real changes.')); return; }
     if (input === '/reason') {
-      Object.assign(state, normalize({ ...state, reasoning: state.reasoning === 'high' ? 'low' : 'high' }));
-      try { saveConfig(state); } catch {}   // a toggle that forgets itself is a trap
+      saveSettings({ reasoning: state.reasoning === 'high' ? 'low' : 'high' });
       say(dim('Reasoning effort: ' + state.reasoning));
       if (TUI) drawStatus();
       return;
