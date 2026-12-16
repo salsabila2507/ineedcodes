@@ -144,12 +144,15 @@ if (args[0] === 'serve' || args[0] === 'telegram') {
   }
   const { createHost, startHttp, startTelegram } = await import('./serve.js');
   const host = createHost(cfg, { cwd });
+  let service;
+  const polling = new AbortController();
   let stopping = false;
   const stopOnSignal = () => {
     if (stopping) return;
     stopping = true;
     console.log(dim('\nStopping: waiting for the current task to end...'));
-    host.stop().finally(() => {
+    polling.abort();
+    host.stop().then(() => service?.close?.()).finally(() => {
       console.log(dim('Stopped.'));
       process.exit(0);
     });
@@ -161,9 +164,8 @@ if (args[0] === 'serve' || args[0] === 'telegram') {
   if (args[0] === 'serve') {
     const port = Number(flag('port', String(cfg.servePort || 7777))) || 7777;
     const token = flag('token', cfg.serveToken || process.env.INEED_SERVE_TOKEN || '');
-    let server;
     try {
-      server = await startHttp(host, { port, token });
+      service = await startHttp(host, { port, token });
     } catch (err) {
       if (err?.code === 'EADDRINUSE') {
         console.error(red('Port ' + port + ' is already in use.') + dim('  Try another one: ineed serve --port ' + (port + 1)));
@@ -174,18 +176,19 @@ if (args[0] === 'serve' || args[0] === 'telegram') {
       }
       process.exit(1);
     }
-    console.log(green('ineed is listening on ') + bold('http://127.0.0.1:' + server.port));
+    console.log(green('ineed is listening on ') + bold('http://127.0.0.1:' + service.port));
     console.log(dim('  folder: ' + cwd + '   model: ' + who));
     console.log(dim('  an app sends work with POST /task {"text": "..."} and follows GET /events'));
     if (!token) console.log(yellow('  no token set: only this computer can reach it (127.0.0.1). Add --token to require one.'));
-  await new Promise(() => {});
+    await new Promise(() => {});
   }
 
   const token = flag('token', cfg.telegramToken || process.env.INEED_TELEGRAM_TOKEN || '');
   const chats = flag('chats', cfg.telegramChats || '').split(',').map(s => s.trim()).filter(Boolean);
   try {
-    await startTelegram(host, { token, chats });
+    service = await startTelegram(host, { token, chats, signal: polling.signal });
   } catch (err) {
+    if (stopping) await new Promise(() => {});
     console.error(red(err.message));
     console.error(dim('  Create a bot with @BotFather, then: ineed telegram --token <token>'));
     process.exit(1);
@@ -193,7 +196,7 @@ if (args[0] === 'serve' || args[0] === 'telegram') {
   console.log(green('ineed is listening for Telegram messages'));
   console.log(dim('  folder: ' + cwd + '   model: ' + who));
   console.log(dim(chats.length ? '  chats allowed: ' + chats.join(', ') : '  every chat is refused until you add its id: --chats <id> (the bot replies with the id it saw)'));
-  console.log(yellow('  messages run commands and edit files in this folder without asking. Keep it to chats you trust.'));
+  console.log(yellow('  messages can run commands or edit files if the saved permissions allow it. Keep it to chats you trust.'));
   await new Promise(() => {});
 }
 

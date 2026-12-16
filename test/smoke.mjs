@@ -1532,8 +1532,9 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   const acceptedBody = await accepted.clone().json().catch(() => ({}));
   let streamed = '';
   const dec = new TextDecoder();
-  // a second stream asks for a task that never ran: it must not see this one
-  const narrow = await fetch(base + '/events?task=t-nobody', { headers: { authorization: 'Bearer t0k' } });
+  // A second stream watches a different accepted task: it must not see this one.
+  const otherId = (await localApp.json()).id;
+  const narrow = await fetch(base + '/events?task=' + encodeURIComponent(otherId), { headers: { authorization: 'Bearer t0k' } });
   const narrowReader = narrow.body.getReader();
   let narrowed = '';
   const pumped = (async () => {
@@ -1570,7 +1571,8 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
       && taskEvents.length > 0 && taskEvents.every(e => e.task === taskId),
     JSON.stringify({ id: acceptedBody.id, tags: taskEvents.map(e => [e.type, e.task]) }).slice(0, 300));
   check('serve: /events?task=<id> keeps another task\'s events out of the stream',
-    narrowed.includes('event: ready') && !narrowed.includes('event: started') && !narrowed.includes('event: done'),
+    narrowed.includes('event: ready') && narrowed.includes('event: done') && !narrowed.includes(taskId)
+      && narrowed.split('\n').filter(l => l.startsWith('data: ')).every(l => JSON.parse(l.slice(6)).task === otherId),
     narrowed.slice(0, 300));
   // a client learns the id from the 202 and opens its stream afterwards, and a
   // fast task is over by then: the events it missed come back, then the stream ends
