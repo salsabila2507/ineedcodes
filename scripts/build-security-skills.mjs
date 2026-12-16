@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // build-security-skills.mjs: converts the three security skill sources into ineed
-// SKILL.md format under the DEVELOPER skills directory. Never shipped in npm.
+// SKILL.md format for inspection in a disposable staging directory. Never installs.
 // Sources must be cloned to /tmp/ineed-skills-src first.
 
 import * as fs from 'node:fs';
@@ -8,11 +8,13 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 
 const SRC = '/tmp/ineed-skills-src';
-const OUT = path.join(os.homedir(), '.ineedcodes', 'skills');
-const relative = path.relative(os.homedir(), OUT);
+const tmp = fs.realpathSync(os.tmpdir());
+const home = fs.realpathSync(os.homedir());
+const relative = path.relative(home, tmp);
 if (!relative || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative))) {
-  throw new Error('Refusing legacy home output: no verified staging manifest.');
+  throw new Error('Refusing legacy home output: select a temporary directory outside HOME.');
 }
+const OUT = fs.mkdtempSync(path.join(tmp, 'ineed-inspect-'));
 const TIERS = new Set(); // name -> scope marker
 
 let made = 0;
@@ -23,6 +25,7 @@ function writeSkill(dir, name, description, body, extra = '') {
   const fm = [
     '---',
     `name: ${name}`,
+    'gated: true',
     'description: >-',
     ...description.split('\n').map(l => '  ' + l.trim()).filter(l => l !== '  '),
     '---',
@@ -97,4 +100,4 @@ for (const [sub, prefix] of vrParts) {
 }
 
 console.log(`Converted: hack-skills=${hackCount}, bba=${bbaCount}, vuln-research=${vrCount}, total=${made}`);
-console.log(`Output: ${OUT} (developer machine only, never in npm)`);
+console.log(`Inspection only: ${OUT}. Not installed. Output is not a verified distribution.`);

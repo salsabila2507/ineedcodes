@@ -65,7 +65,10 @@ export function skillsSync(opts = {}) {
     for (const e of skills) {
       fs.mkdirSync(path.join(dest, e.name));
       added.push(e.name);
-      fs.cpSync(path.join(src, e.name), path.join(dest, e.name), { recursive: true, force: false, errorOnExist: true });
+      const from = path.join(src, e.name), to = path.join(dest, e.name);
+      for (const entry of fs.readdirSync(from)) {
+        fs.cpSync(path.join(from, entry), path.join(to, entry), { recursive: true, force: false, errorOnExist: true });
+      }
       copied++;
     }
     return { ok: true, copied, dest, repo, commit, added, replaced: [] };

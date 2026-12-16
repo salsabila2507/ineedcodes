@@ -367,7 +367,7 @@ ineed unlock          # set your own keyword that reveals gated skills
 ```
 
 Mention that keyword in a task (or in `/skills`) to reveal them. Use only on
-systems you are authorized to test. Sync refuses empty sources, missing visibility metadata, and existing skill directories before copying. It does not update or delete existing skills. This preflight does not authenticate the source or guarantee rollback on an I/O failure. The legacy generator refuses its home-directory destination.
+systems you are authorized to test. Sync refuses empty sources, missing visibility metadata, and existing skill directories before copying. It does not update or delete existing skills. This preflight does not authenticate the source or guarantee rollback on an I/O failure. The developer generator stages gated output outside HOME for inspection only; the output is not a verified distribution.
 
 ### Project instructions
 

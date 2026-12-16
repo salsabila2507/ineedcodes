@@ -19,10 +19,12 @@ function fixture(dir, name, gate = '') {
   fs.writeFileSync(path.join(dest, 'SKILL.md'), `---\nname: ${name}\n${gate}---\nNeutral fixture.\n`);
 }
 
-test('legacy generator has a guard before any source access (static check only)', () => {
+test('legacy generator stages outside HOME and marks output gated (static check only)', () => {
   const source = fs.readFileSync(new URL('../scripts/build-security-skills.mjs', import.meta.url), 'utf8');
   const guard = source.indexOf('Refusing legacy home output');
   assert.ok(guard !== -1 && guard < source.indexOf('fs.mkdirSync('));
+  assert.match(source, /const OUT = fs\.mkdtempSync\(path\.join\(tmp,/);
+  assert.match(source, /'gated: true'/);
 });
 
 for (const kind of ['empty', 'missing-gate', 'collision']) {
