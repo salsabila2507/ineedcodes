@@ -1212,7 +1212,7 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
 {
   const { merge } = await import('../src/init.js');
   const tricky = 'Use sed s/x/y/ and $& carefully, $1 too';
-  const fresh = '# AGENTS.md\n\n<!-- ineed:init begin -->\nAdd project-specific rules below.\n<!-- ineed:init end -->\n';
+  const fresh = '<!-- ineed:report begin -->\n# AGENTS.md\n<!-- ineed:report end -->\n\n<!-- ineed:init begin -->\nAdd project-specific rules below.\n<!-- ineed:init end -->\n';
   const before = fresh + '\n' + tricky + '\n';
   const merged = merge(before, fresh);
   check('init: a note containing $& survives the merge unchanged',
@@ -1385,12 +1385,13 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
 // ── regressions found by the second review pass ──
 {
   const { merge } = await import('../src/init.js');
-  const before = '# AGENTS.md\n\nReport v1\n\n<!-- ineed:init begin -->\nAdd project-specific rules below.\n<!-- ineed:init end -->\n';
+  const report = version => `<!-- ineed:report begin -->\n# AGENTS.md\n\nReport ${version}\n<!-- ineed:report end -->\n\n<!-- ineed:init begin -->\nAdd project-specific rules below.\n<!-- ineed:init end -->\n`;
+  const before = report('v1');
   const user = before + '\n## House rules\n- never touch migrations\n';
-  const merged = merge(user, '# AGENTS.md\n\nReport v2\n\n<!-- ineed:init begin -->\nAdd project-specific rules below.\n<!-- ineed:init end -->\n');
+  const merged = merge(user, report('v2'));
   check('init: /init keeps the rules a person appended, and rebuilds only the report',
     merged.includes('never touch migrations') && merged.includes('Report v2') && !merged.includes('Report v1'));
-  const headed = merge('# My own title\n\nnotes\n\n' + user, '# AGENTS.md\n\nReport v3\n');
+  const headed = merge('# My own title\n\nnotes\n\n' + user, report('v3'));
   check('init: /init keeps a heading the person wrote above the report',
     headed.includes('My own title') && headed.includes('Report v3') && (headed.match(/## Project|Report v3/g) || []).length === 1);
 }
