@@ -565,7 +565,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
         }
       };
 
-      const PARALLEL_READS = Math.min(8, Math.max(2, Number(cfg.parallelReads) || 6));
+      const PARALLEL_READS = Math.min(8, Math.max(1, Number(cfg.parallelReads) || 6));
       const runReadGroup = async group => {
         const readCache = new Map(); // a write between groups invalidates every read
         const out = new Array(group.length);

@@ -177,3 +177,190 @@ test('JSON: exhaustive non-default field round trip; env overrides change only t
     apiKey: 'fixture-env', maxSteps: 7, tokenBudget: 20 });
   assert.deepEqual(s.read(), fields);
 });
+
+// Exercise consumers, not just the serializer. Only the child imports the app:
+// its HOME, executable search path, config, memory and fetch are all fixtures.
+function runtime(t, patch, check, opts = {}) {
+  const s = sandbox(t, patch);
+  const run = `import assert from 'node:assert/strict'; import fs from 'node:fs';
+    import { loadConfig } from ${JSON.stringify(src('config'))};
+    import { runObjective } from ${JSON.stringify(src('agent'))};
+    const cfg = loadConfig();
+    const work = (hooks = {}) => runObjective(cfg, 'Describe the fixture notes', process.cwd(), [], hooks);
+    const reply = (tool_calls = [], usage = {}) => Response.json({choices:[{message:{role:'assistant',content:'fixture answer',tool_calls}}],usage});
+    const call = (id,name,input) => ({id,type:'function',function:{name,arguments:JSON.stringify(input)}});
+    await (${check})();`;
+  s.evaluate(run, opts);
+}
+
+test('plan, explain, memory, reasoning, stream, URL, key and model affect the request', t => {
+  runtime(t, { provider: 'b', mode: 'plan', explain: 'short', stream: true, reasoning: 'high', memory: true }, async () => {
+    let seen = 0;
+    let memoryStarts = 0;
+    globalThis.fetch = async (url, opts) => {
+      assert.equal(url, cfg.baseUrl + '/chat/completions');
+      const req = JSON.parse(opts.body);
+      assert.equal(opts.headers.authorization, 'Bearer fixture-b');
+      assert.equal(req.model, 'second/large');
+      assert.equal(req.reasoning_effort, 'high');
+      assert.equal(req.stream, true);
+      assert.match(req.messages[0].content, /Answer style: short/);
+      assert.ok(req.tools.some(t => t.function.name === 'read_file'));
+      assert.ok(!req.tools.some(t => t.function.name === 'write_file'));
+      seen++;
+      return new Response('data: {"choices":[{"delta":{"content":"fixture"}}]}\n\ndata: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    };
+    // Use a raw, non-aliased ID; the profile round-trip test covers catalogs.
+    cfg.modelAlias = '';
+    await work({ onMemoryStart() { memoryStarts++; } });
+    cfg.memory = false;
+    await work({ onMemoryStart() { memoryStarts++; } });
+    assert.equal(seen, 2);
+    assert.equal(memoryStarts, 1);
+  });
+});
+
+test('maxSteps and tokenBudget each stop a neutral fixture loop', t => {
+  runtime(t, { maxSteps: 5, tokenBudget: 0 }, async () => {
+    let n = 0;
+    cfg.modelAlias = '';
+    globalThis.fetch = async () => reply([call(String(++n), 'list_files', { path: '.' })], { prompt_tokens: 6, completion_tokens: 4 });
+    assert.equal((await work()).stopReason, 'step_limit');
+    assert.equal(n, 5);
+    cfg.tokenBudget = 15;
+    n = 0;
+    assert.equal((await work()).stopReason, 'budget');
+    assert.equal(n, 2);
+  });
+});
+
+test('models map and maxWorkers control worker requests and concurrency', t => {
+  runtime(t, { models: { research: 'fixture-research' }, maxWorkers: 2 }, async () => {
+    cfg.modelAlias = '';
+    let workers = 0, live = 0, peak = 0, lead = 0;
+    globalThis.fetch = async (_url, opts) => {
+      const { model } = JSON.parse(opts.body);
+      if (model === cfg.model) return ++lead === 1
+        ? reply(['alpha', 'beta'].map(id => call(id, 'spawn_agent', { role: 'research', objective: 'Describe ' + id }))) : reply();
+      assert.equal(model, 'fixture-research');
+      workers++; peak = Math.max(peak, ++live);
+      await new Promise(r => setImmediate(r)); live--;
+      return reply();
+    };
+    await work();
+    assert.equal(workers, 2); assert.equal(peak, cfg.maxWorkers);
+  });
+});
+
+test('MCP echo uses the shell decision; network decision, search template and netLocal govern web search', t => {
+  const mcp = fileURLToPath(new URL('./fixtures/mini-mcp.mjs', import.meta.url));
+  runtime(t, { mcp: true, permShell: 'ask', permNet: 'ask', searchUrl: 'http://127.0.0.1/notes?q={query}', netLocal: true }, async () => {
+    fs.writeFileSync('mcp.json', JSON.stringify({ sample: { command: process.execPath, args: [process.env.FIXTURE_MCP] } }));
+    cfg.modelAlias = '';
+    let step = 0, fetched = 0;
+    const approvals = [];
+    globalThis.fetch = async (url, opts) => {
+      if (String(url) === 'http://127.0.0.1/notes?q=two%20words') { fetched++; return new Response('fixture search result'); }
+      assert.equal(String(url), cfg.baseUrl + '/chat/completions');
+      const body = JSON.parse(opts.body);
+      const echo = body.tools.find(t => t.function.name === 'mcp_sample_echo');
+      assert.equal(Boolean(echo), cfg.mcp);
+      return ++step === 1 ? reply([...(echo ? [call('e', echo.function.name, { message: 'hello' })] : []),
+        call('w', 'web_search', { query: 'two words' })]) : reply();
+    };
+    const hooks = { onApprove(category) { approvals.push(category); return true; } };
+    await work(hooks);
+    assert.deepEqual(approvals, ['shell', 'net']); assert.equal(fetched, 1);
+    cfg.mcp = false; cfg.netLocal = false; cfg.permNet = 'allow'; step = 0;
+    await work(hooks);
+    assert.deepEqual(approvals, ['shell', 'net']); assert.equal(fetched, 1);
+  }, { env: { INEED_MCP_CONFIG: 'mcp.json', FIXTURE_MCP: mcp } });
+});
+
+test('edit permission controls fixture writes; humanize changes prose only when enabled', t => {
+  runtime(t, { permEdit: 'ask', humanize: false }, async () => {
+    cfg.modelAlias = '';
+    let step, prompts = 0;
+    const content = 'Our fixture notebook has a cutting-edge table of contents for the sample.';
+    globalThis.fetch = async () => ++step === 1 ? reply([call('edit', 'write_file', { path: 'notes.md', content })]) : reply();
+    const hooks = { onApprove(category) { assert.equal(category, 'edit'); prompts++; return false; } };
+    step = 0; await work(hooks); assert.equal(fs.existsSync('notes.md'), false);
+    cfg.permEdit = 'allow'; step = 0; await work(hooks); assert.equal(fs.readFileSync('notes.md', 'utf8'), content);
+    cfg.humanize = true; step = 0; await work(hooks); assert.match(fs.readFileSync('notes.md', 'utf8'), /a new table/);
+    assert.equal(prompts, 1);
+  });
+});
+
+test('lastGood reorders only the eligible suffix-filtered picker entries', t => {
+  const s = sandbox(t, { lastGood: 'first/large', modelSuffix: 'large,small' });
+  const out = s.session(['/model', '1']);
+  assert.match(out, /1\. first\/large/);
+  assert.equal(s.read().model, 'first/large');
+  s.session(['/config models small']);
+  const filtered = s.session(['/model', '']);
+  assert.match(filtered, /1\. first\/small/);
+  assert.doesNotMatch(filtered, /\d\. first\/large/);
+});
+
+test('parallelReads=1 starts just one read in a scheduling turn; 3 starts three', t => {
+  runtime(t, { parallelReads: 1 }, async () => {
+    cfg.modelAlias = '';
+    for (const limit of [cfg.parallelReads, 3]) {
+      cfg.parallelReads = limit;
+      let step = 0, pending = 0, peak = 0;
+      globalThis.fetch = async () => ++step === 1
+        ? reply(['a', 'b', 'c'].map(id => call(id, 'read_file', { path: id }))) : reply();
+      await work({ onTool() { peak = Math.max(peak, ++pending); queueMicrotask(() => pending--); } });
+      assert.equal(peak, limit);
+    }
+  });
+});
+
+test('serve reads saved port and token, binds only loopback and protects health', t => {
+  const s = sandbox(t, { servePort: 8172, serveToken: 'fixture-health' });
+  // Capture the port passed by the CLI; let the OS assign the actual test port.
+  const preload = `import http from 'node:http'; import assert from 'node:assert/strict';
+    const listen = http.Server.prototype.listen;
+    http.Server.prototype.listen = function(port, host, ready) {
+      assert.equal(port, 8172); assert.equal(host, '127.0.0.1');
+      return listen.call(this, 0, host, async () => {
+        ready(); const url = 'http://127.0.0.1:'+this.address().port+'/health';
+        assert.equal((await fetch(url)).status, 401);
+        assert.equal((await fetch(url,{headers:{authorization:'Bearer fixture-health'}})).status, 200);
+        console.log('fixture-health-ok'); process.exit(0);
+      });
+    };`;
+  assert.match(s.run([cli, 'serve'], { preload, env: { INEED_SERVE_TOKEN: 'fixture-unused' } }), /fixture-health-ok/);
+});
+
+test('telegram uses the saved token and chat list; only synthetic status messages reach the stub', t => {
+  const s = sandbox(t, { telegramToken: 'fixture-bot', telegramChats: '101, 202' });
+  const preload = `import assert from 'node:assert/strict'; let replies = 0;
+    globalThis.fetch = async (url, opts) => {
+      const base = 'https://fixture.invalid/botfixture-bot/';
+      assert.ok(url.startsWith(base)); const method = url.slice(base.length);
+      if (method === 'getMe') return Response.json({ok:true,result:{}});
+      if (method === 'getUpdates') return Response.json({ok:true,result:[202,303].map(id=>({update_id:id,message:{text:'/status',chat:{id}}}))});
+      assert.equal(method,'sendMessage'); const {chat_id,text} = JSON.parse(opts.body);
+      if (++replies === 1) { assert.equal(chat_id,'202'); assert.match(text,/Ready/); }
+      else { assert.equal(chat_id,'303'); assert.match(text,/not allowed/); console.log('fixture-chats-ok');process.exit(0); }
+      return Response.json({ok:true,result:{}});
+    };`;
+  assert.match(s.run([cli, 'telegram'], { preload, env: { INEED_TELEGRAM_API: 'https://fixture.invalid', INEED_TELEGRAM_TOKEN: 'fixture-unused' } }), /fixture-chats-ok/);
+});
+
+test('TUI, mouse and theme reach display consumers in a synthetic terminal', t => {
+  const tty = `Object.defineProperty(process.stdin,'isTTY',{value:true});
+    Object.defineProperty(process.stdout,'isTTY',{value:true}); process.stdin.setRawMode=()=>{};`;
+  for (const [tui, mouse] of [[false, true], [true, false], [true, true]]) {
+    const s = sandbox(t, { tui, mouse, theme: 'nord' });
+    const out = s.evaluate(`import {loadConfig} from ${JSON.stringify(src('config'))};
+      import {startSession} from ${JSON.stringify(src('session'))};
+      import {getTheme} from ${JSON.stringify(src('ui'))};
+      await startSession(loadConfig()); console.log('theme='+getTheme());process.exit(0);`,
+    { env: { TERM: 'xterm', NO_COLOR: '0' }, preload: tty });
+    assert.equal(out.includes('\x1b[?1049h'), tui);
+    assert.equal(out.includes('\x1b[?1000h'), tui && mouse);
+    assert.match(out, /theme=nord/);
+  }
+});
