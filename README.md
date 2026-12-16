@@ -142,7 +142,7 @@ When the agent asks before changing a file or running a command, ineed asks you:
 
 ## From Telegram or an app
 
-The same agent, reachable when the terminal is closed. Both doors feed one task queue, so two tasks never edit the same folder at once.
+Each running command has its own in-memory queue and runs one task at a time. Two processes do **not** share a queue or lock a folder. Use separate working folders if you run `serve` and `telegram` at the same time.
 
 ```bash
 ineed telegram --token <bot-token>     # chat with it from Telegram
@@ -151,9 +151,22 @@ ineed serve --token <secret>          # a local HTTP API for an app
 
 **Telegram.** Create a bot with @BotFather, then send it a message. Every chat is refused until you allow it: the bot replies with the chat id it saw, and you add it with `--chats 1234567` (or `telegramChats` in the config). `/status` shows what it is doing; anything else is a task.
 
-**HTTP.** `POST /task` with `{"text": "..."}` accepts work and answers `202` at once with the id of the task it queued, `GET /events` streams what happens (server-sent events: `started`, `tool`, `note`, `done`, `error`, each carrying `task`), `GET /events?task=<id>` keeps only that task's events, replays the ones it already produced, and closes once it is over, and `GET /health` returns whether it is busy and for how many. It listens on `127.0.0.1` only, and `--token` requires `Authorization: Bearer <token>` on every call, `/health` included.
+**HTTP.** `ineed serve` listens on `127.0.0.1` (default port `7777`). With `--token`, send `Authorization: Bearer <token>` on every call, including `/health`. Without a token, use a local client without a browser Origin and send POST bodies as `application/json`.
 
-Both run in the folder you start them in, with the saved provider, model and permissions. There is nobody to approve a command in a chat, so `permEdit` and `permShell` decide: `ask` behaves like "nobody to ask" and lets the task run. Keep remote control to chats and networks you trust.
+| Request | Response |
+|---|---|
+| `POST /task` with `{"text":"say hello"}` | `202 {"ok":true,"id":"<id>","accepted":"say hello"}`. `text` must be a nonblank string; the entire UTF-8 JSON body may be at most 100,000 bytes. `accepted` previews the first 120 Unicode code points after trimming. The ID is opaque; acceptance is not completion. |
+| `GET /health` | `200 {"ok":true,"version":1,"busy":false,"queued":0}`. `queued` excludes the running task. |
+| `GET /events?task=<id>` | `200 text/event-stream` for an accepted task, even while queued. Replays retained events, sends live events, then closes immediately after `done` or `error`. Unknown or evicted ID: `404` JSON, not a stream. |
+| `GET /events` | `200 text/event-stream` for **new** events across all tasks in this host. Stays open across task completions. |
+
+The first SSE frame is `ready`; its JSON `data` has `busy`, `queued`, `cwd`, `model` and `task` (ID or `null` for the global feed). Task frames have `type` and `task`. `started`, `text`, and `note` carry `text`; `tool` carries `name`. `done` carries `text`, `changed` (paths), and `aborted`; `error` carries `text`, `changed`, and `partial:true`. A task cancelled in the queue sends `done` with `aborted:true` without `started`. SSE comments (`: ping`) are keepalives, not task events.
+
+Replay is not an archive: all pending tasks and the last 32 completed tasks are addressable. Each keeps a rolling tail of about 256 KiB of JSON events, always retaining the latest event even if larger. Restart clears history; old IDs do not refer to new tasks.
+
+Errors use `{"ok":false,"error":"..."}`: `400` invalid JSON or `text`, `401` unauthorized call, `404` unknown route or task, `413` oversized body, `421` wrong Host, `503` host shutting down (no new ID).
+
+Both use the saved provider, model and permissions. There is no approval prompt on a remote host: an edit, shell command or tool that requires approval is **denied** under `ask`. Set `allow` only for operations you intend to permit unattended. Keep remote control to chats and networks you trust.
 
 ## Session shortcuts
 
