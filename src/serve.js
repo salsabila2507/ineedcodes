@@ -2,6 +2,7 @@
 
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { runObjective } from './agent.js';
 import { acpRoute } from './acpsession.js';
 
@@ -53,6 +54,7 @@ export function createHost(cfg, { cwd, onEvent = () => {} } = {}) {
         throw new Error('The saved model belongs to an agent (' + cfg.model + '). ineed serve and ineed telegram run ineed\'s own loop, so pick a provider model for remote work: /model in a session.');
       }
       const r = await runObjective(cfg, task, cwd, [], {
+        onApprove: () => false,
         onRunStart: c => { current = c; if (stopping) c.abort(); },
         onRunEnd: () => { current = null; },
         onNote: note => emitTask({ type: 'note', text: String(note) }),
@@ -189,7 +191,7 @@ export function startHttp(host, { port = 7777, token = '', hostname = '127.0.0.1
     }
 
     if (req.method === 'POST' && url.pathname === '/task') {
-      let body = '';
+      const chunks = [];
       let size = 0;
       let tooBig = false;
       req.on('data', chunk => {
@@ -199,20 +201,21 @@ export function startHttp(host, { port = 7777, token = '', hostname = '127.0.0.1
           tooBig = true;
           // answer instead of destroying the socket: a destroyed request shows up
           // in the client as a network error, not as "your body is too large"
-          json(res, 413, { ok: false, error: 'body too large: send less than 100 KB of text' });
+          chunks.length = 0;
+          json(res, 413, { ok: false, error: 'JSON body exceeds 100000 bytes' });
           req.resume();   // drain, so the response is delivered
           return;
         }
-        body += chunk;
+        chunks.push(chunk);
       });
       req.on('end', () => {
         if (tooBig) return;
-        let text = '';
-        try { text = String(JSON.parse(body || '{}').text ?? ''); } catch { return json(res, 400, { ok: false, error: 'body must be JSON: {"text": "..."}' }); }
-        if (!text.trim()) return json(res, 400, { ok: false, error: 'text is required' });
+        let text;
+        try { text = JSON.parse(Buffer.concat(chunks, size).toString('utf8'))?.text; } catch { return json(res, 400, { ok: false, error: 'body must be JSON: {"text": "..."}' }); }
+        if (typeof text !== 'string' || !text.trim()) return json(res, 400, { ok: false, error: 'text must be a nonblank string' });
         const run = host.submit(text);
         if (!run.id) return json(res, 503, { ok: false, error: 'host is stopping' });
-        json(res, 202, { ok: true, id: run.id, accepted: text.trim().slice(0, 120) });
+        json(res, 202, { ok: true, id: run.id, accepted: [...text.trim()].slice(0, 120).join('') });
       });
       return;
     }
@@ -259,8 +262,14 @@ const chunk = (text, size = 3800) => {
   return out;
 };
 
-export async function startTelegram(host, { token, chats = [], apiBase = process.env.INEED_TELEGRAM_API || 'https://api.telegram.org', signal } = {}) {
+export async function startTelegram(host, { token, chats = [], apiBase = process.env.INEED_TELEGRAM_API || 'https://api.telegram.org', signal: parentSignal } = {}) {
   if (!token) throw new Error('no Telegram bot token. Set it with: ineed telegram --token <token> (or telegramToken in config)');
+  const controller = new AbortController();
+  const { signal } = controller;
+  const stop = () => controller.abort();
+  if (parentSignal?.aborted) stop();
+  else parentSignal?.addEventListener('abort', stop, { once: true });
+  const cleanup = () => parentSignal?.removeEventListener('abort', stop);
   const allow = chats.map(String).filter(Boolean);
   const call = async (method, params) => {
     const res = await fetch(`${apiBase}/bot${token}/${method}`, {
@@ -278,8 +287,6 @@ export async function startTelegram(host, { token, chats = [], apiBase = process
   };
 
   let offset = 0;
-  let running = true;
-  const stop = () => { running = false; };
 
   const handle = async update => {
     const msg = update.message ?? update.edited_message;
@@ -301,6 +308,7 @@ export async function startTelegram(host, { token, chats = [], apiBase = process
     // task, so the submit happens whatever the send does
     await reply(chatId, 'Working on it: ' + text.slice(0, 200))
       .catch(err => console.error('ineed: could not acknowledge the telegram message: ' + String(err?.message ?? err)));
+    if (signal.aborted) return;
     // the queue serializes the work; this loop must keep reading updates while
     // it runs, or /status and other chats would wait for the task to finish
     host.submit(text).then(async r => {
@@ -315,32 +323,33 @@ export async function startTelegram(host, { token, chats = [], apiBase = process
 
   // one call before anything is announced: a wrong token answers 401 here, where
   // the caller can still say so, instead of a poll loop that retries in silence
-  await call('getMe', {});
+  try { await call('getMe', {}); } catch (err) { cleanup(); throw err; }
 
   (async () => {
     let failures = 0;
-    while (running) {
+    while (!signal.aborted) {
       let updates = [];
       try {
         updates = await call('getUpdates', { offset, timeout: 30, allowed_updates: ['message'] });
         failures = 0;
       } catch (err) {
-        if (signal?.aborted) return;
+        if (signal.aborted) return;
         // a flaky network or a revoked token: say so once, then keep trying quietly
         failures += 1;
         if (failures === 1 || failures % 20 === 0) {
           console.error('ineed: telegram ' + (String(err?.message ?? err).slice(0, 160)) + ' (retrying)');
         }
-        await new Promise(r => setTimeout(r, 3000));
+        await sleep(3000, null, { signal }).catch(() => {});
         continue;
       }
-      if (!Array.isArray(updates)) { await new Promise(r => setTimeout(r, 1000)); continue; }
+      if (!Array.isArray(updates)) { await sleep(1000, null, { signal }).catch(() => {}); continue; }
       for (const u of updates) {
+        if (signal.aborted) return;
         offset = Math.max(offset, Number(u.update_id) + 1);
         await handle(u).catch(() => {});
       }
     }
-  })();
+  })().finally(cleanup);
 
   return { stop, allowedChats: allow };
 }
