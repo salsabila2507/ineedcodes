@@ -3,6 +3,7 @@
 // composer, and a compact bottom bar (model / reasoning / working directory).
 // Falls back to a plain REPL (same commands) when stdout is not a TTY, so tests and pipes keep working.
 
+import { isAllowed, permissionKeys, setPermissions } from './permissions.js';
 import * as readline from 'node:readline';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -280,6 +281,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   let lastSigint = 0;
   let closed = false;
   const approved = new Set(); // session-wide "always allow" grants
+  const effective = cat => isAllowed(state, approved, cat) ? 'allow' : 'ask';
   const pendingLines = [];
   const steerQueue = [];      // notes typed while a task runs, injected mid-task
   const pendingAnswers = [];  // y/n typed before a question appeared, for that question
@@ -899,9 +901,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
           : await ask('     [y] once (Enter) · [a] this session · [s] always (save) · [n] no: ', { onEof: 'n' });
         const c = a.trim().toLowerCase();
         if (c === 's' || c === 'save' || c === 'simpan') {
-          approved.add(cat);
-          if (cat === 'edit') Object.assign(state, normalize({ ...state, permEdit: 'allow' }));
-          if (cat === 'shell') Object.assign(state, normalize({ ...state, permShell: 'allow' }));
+          setPermissions(state, approved, { [permissionKeys[cat]]: 'allow' });
           saveConfig(state);
           say(T.success('     ✓ always allowed') + T.muted('  saved to config. /perm safe to undo.'));
           return 'always';
@@ -1119,23 +1119,24 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     '/config': async () => {
       const allowText = v => v === 'allow' ? 'always allowed' : 'asks first';
       const save = (patch, msg) => {
+        setPermissions(state, approved, patch);
         Object.assign(state, normalize({ ...state, ...patch }));
         try { saveConfig(state); } catch {}
         say(green('  ✓ ') + T.text(msg));
         if (TUI) drawStatus();
       };
-      const permChoices = (key, what) => ({
-        current: allowText(state[key]),
+      const permChoices = (category, what) => ({
+        current: allowText(effective(category)),
         choices: [
           { label: 'Always allowed', hint: 'faster, it never stops to ask', value: 'allow' },
           { label: 'Ask me every time', hint: 'safest, recommended when you are starting out', value: 'ask' }
-        ].map(c => ({ ...c, current: c.value === state[key] })),
-        apply: v => save({ [key]: v }, what + ': ' + allowText(v))
+        ].map(c => ({ ...c, current: c.value === effective(category) })),
+        apply: v => save({ [permissionKeys[category]]: v }, what + ': ' + allowText(v))
       });
       const buildSettings = () => [
-        { label: 'May it change files?', question: 'Permission to change files?', ...permChoices('permEdit', 'change files') },
-        { label: 'May it run commands?', question: 'Permission to run commands?', ...permChoices('permShell', 'run commands') },
-        { label: 'May it use the internet?', question: 'Permission to use the internet?', ...permChoices('permNet', 'use the internet') },
+        { label: 'May it change files?', question: 'Permission to change files?', ...permChoices('edit', 'change files') },
+        { label: 'May it run commands?', question: 'Permission to run commands?', ...permChoices('shell', 'run commands') },
+        { label: 'May it use the internet?', question: 'Permission to use the internet?', ...permChoices('net', 'use the internet') },
         {
           label: 'Work mode', question: 'May the agent change files?',
           current: mode === 'plan' ? 'plan (read only)' : 'build (can change files)',
@@ -1369,9 +1370,10 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         if (TUI) { layout({ clear: true }); drawStatus(); }
         return;
       }
-      if (setting === 'net' && ['allow', 'ask'].includes(value)) { Object.assign(state, normalize({ ...state, permNet: value })); persist(); say(green('  net perm: ' + value)); return; }
-      if (setting === 'edit' && ['allow', 'ask'].includes(value)) { Object.assign(state, normalize({ ...state, permEdit: value })); persist(); say(green('  edit perm: ' + value)); return; }
-      if (setting === 'shell' && ['allow', 'ask'].includes(value)) { Object.assign(state, normalize({ ...state, permShell: value })); persist(); say(green('  shell perm: ' + value)); return; }
+      if (Object.hasOwn(permissionKeys, setting) && ['allow', 'ask'].includes(value)) {
+        setPermissions(state, approved, { [permissionKeys[setting]]: value });
+        persist(); say(green('  ' + setting + ' perm: ' + value)); return;
+      }
       if (setting === 'models' || setting === 'modelsuffix') {
         const v = parts.slice(1).join(' ').trim();
         // with no value, report; clearing needs an explicit off/all/none
@@ -1420,9 +1422,10 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         else if (key === 'mode') { const v = await ask('   mode (plan/build): '); if (['plan', 'build'].includes(v)) { mode = v; Object.assign(state, normalize({ ...state, mode: v })); saveConfig(state); } }
         else if (key === 'reasoning') { const v = await ask('   reasoning (low/high): '); if (['low', 'high'].includes(v)) { Object.assign(state, normalize({ ...state, reasoning: v })); saveConfig(state); } }
         else if (key === 'depth') { const v = await ask('   depth (short/normal/deep): '); if (['short', 'normal', 'deep'].includes(v)) { Object.assign(state, normalize({ ...state, explain: v })); saveConfig(state); } }
-        else if (key === 'edit perm') { const v = await ask('   edit perm (allow/ask): '); if (['allow', 'ask'].includes(v)) { Object.assign(state, normalize({ ...state, permEdit: v })); saveConfig(state); } }
-        else if (key === 'shell perm') { const v = await ask('   shell perm (allow/ask): '); if (['allow', 'ask'].includes(v)) { Object.assign(state, normalize({ ...state, permShell: v })); saveConfig(state); } }
-        else if (key === 'net perm') { const v = await ask('   net perm (allow/ask): '); if (['allow', 'ask'].includes(v)) { Object.assign(state, normalize({ ...state, permNet: v })); saveConfig(state); } }
+        else if (['edit perm', 'shell perm', 'net perm'].includes(key)) {
+          const v = await ask('   ' + key + ' (allow/ask): ');
+          if (['allow', 'ask'].includes(v)) { setPermissions(state, approved, { [permissionKeys[key.split(' ')[0]]]: v }); saveConfig(state); }
+        }
         else if (key === 'memory') { const v = await ask('   memory (on/off): '); if (['on', 'off'].includes(v)) { Object.assign(state, normalize({ ...state, memory: v === 'on' })); saveConfig(state); } }
         else if (key === 'humanizer') { const v = await ask('   humanizer (on/off): '); if (['on', 'off'].includes(v)) { Object.assign(state, normalize({ ...state, humanize: v === 'on' })); saveConfig(state); } }
         say(green('   Saved.'));
@@ -1517,40 +1520,40 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     }
     if (input === '/perm' || input.startsWith('/perm ')) {
       const arg = input.slice(5).trim();
-      const apply = (pe, ps, msg) => {
-        Object.assign(state, normalize({ ...state, permEdit: pe, permShell: ps }));
+      const apply = (patch, msg) => {
+        setPermissions(state, approved, patch);
         saveConfig(state);
         say(green(msg));
         if (TUI) drawStatus();
       };
-      if (arg === 'auto') return apply('allow', 'allow', 'Permissions: edits and shell run without asking.');
-      if (arg === 'safe') return apply('ask', 'ask', 'Permissions: edits and shell ask first.');
+      if (arg === 'auto') return apply({ permEdit: 'allow', permShell: 'allow' }, 'Permissions: edits and shell run without asking.');
+      if (arg === 'safe') return apply({ permEdit: 'ask', permShell: 'ask' }, 'Permissions: edits and shell ask first.');
       const parts = arg.split(/\s+/);
       if (parts[0] === 'edit' && ['allow', 'ask'].includes(parts[1])) {
-        return apply(parts[1], state.permShell, `Edit permission: ${parts[1]}.`);
+        return apply({ permEdit: parts[1] }, `Edit permission: ${parts[1]}.`);
       }
       if (parts[0] === 'shell' && ['allow', 'ask'].includes(parts[1])) {
-        return apply(state.permEdit, parts[1], `Shell permission: ${parts[1]}.`);
+        return apply({ permShell: parts[1] }, `Shell permission: ${parts[1]}.`);
       }
       if (!arg && (TUI || canPickInteractive())) {
         busy = true;
         let pick = null;
         try {
-          const now = state.permEdit === 'ask' && state.permShell === 'ask' ? 'safe' : state.permEdit === 'allow' && state.permShell === 'allow' ? 'auto' : '';
+          const now = effective('edit') === 'ask' && effective('shell') === 'ask' ? 'safe' : effective('edit') === 'allow' && effective('shell') === 'allow' ? 'auto' : '';
           pick = await choose('Should it ask before it changes files or runs commands?', [
             { label: 'Ask first', hint: 'you approve every change, safest when starting out', value: 'safe', current: now === 'safe' },
             { label: 'Work freely', hint: 'no questions, faster for people who trust it', value: 'auto', current: now === 'auto' },
             { label: 'Choose one by one', hint: 'opens settings', value: 'custom', current: !now }
           ]);
         } finally { busy = false; }
-        if (pick === 'safe') apply('ask', 'ask', 'Permissions: edits and shell ask first.');
-        if (pick === 'auto') apply('allow', 'allow', 'Permissions: edits and shell run without asking.');
+        if (pick === 'safe') apply({ permEdit: 'ask', permShell: 'ask' }, 'Permissions: edits and shell ask first.');
+        if (pick === 'auto') apply({ permEdit: 'allow', permShell: 'allow' }, 'Permissions: edits and shell run without asking.');
         if (pick === 'custom') return handleInner('/config');
         return afterTask();
       }
       say(T.muted('  ── permissions ──'));
-      say('  ' + T.muted('edit') + '   ' + T.text(state.permEdit) + T.muted('  (write_file, edit_file, delete_file)'));
-      say('  ' + T.muted('shell') + '   ' + T.text(state.permShell));
+      say('  ' + T.muted('edit') + '   ' + T.text(effective('edit')) + T.muted('  (write_file, edit_file, delete_file)'));
+      say('  ' + T.muted('shell') + '   ' + T.text(effective('shell')));
       say('  ' + T.muted('granted this session') + '  ' + T.text([...approved].join(', ') || 'none'));
       say('');
       say('  ' + T.muted('/perm auto') + '   never ask (saved)');
@@ -1586,9 +1589,9 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       say('  ' + T.muted('mode      ') + (mode === 'plan'
         ? T.text('plan') + T.muted(' (read only, changes nothing)')
         : T.text('build') + T.muted(' (may change files)')) + T.muted('  change: /build or /plan'));
-      say('  ' + T.muted('allow     ') + T.muted('edit files ') + askState(state.permEdit)
-        + T.muted(' · run commands ') + askState(state.permShell)
-        + T.muted(' · use internet ') + (state.permNet === 'ask' ? T.text('asks first') : T.success('always allowed'))
+      say('  ' + T.muted('allow     ') + T.muted('edit files ') + askState(effective('edit'))
+        + T.muted(' · run commands ') + askState(effective('shell'))
+        + T.muted(' · use internet ') + (effective('net') === 'ask' ? T.text('asks first') : T.success('always allowed'))
         + T.muted('  change: /perm auto'));
       say('  ' + T.muted('memory    ') + onOff(state.memory) + T.muted(' (notes from earlier sessions)')
         + T.muted('  change: /memory'));
@@ -2070,7 +2073,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         ]
       : [
           dim('Type what you want. ') + bold('menu') + dim(' shows what you can do, /help lists every command.')
-            + (state.permEdit === 'ask' || state.permShell === 'ask' ? dim(' Edits and shell ask first: /perm auto to relax.') : '')
+            + (effective('edit') === 'ask' || effective('shell') === 'ask' ? dim(' Edits and shell ask first: /perm auto to relax.') : '')
         ];
     for (const l of lines) say(l);
     // an old config may still point at the retired built-in gateway: say so
@@ -2313,7 +2316,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     // most, and dropped one by one when the terminal is narrow.
     const bits = [trunc(shortPath(process.cwd()), 30)];
     if (cols >= 64) bits.push(state.memory ? 'icm on' : 'icm off');
-    if (cols >= 84) bits.push(state.permEdit === 'allow' && state.permShell === 'allow' ? 'perm auto' : 'perm ask');
+    if (cols >= 84) bits.push(effective('edit') === 'allow' && effective('shell') === 'allow' ? 'perm auto' : 'perm ask');
     const hint = bits.join(' · ');
     const pad = Math.max(0, cols - 2 - visLen(rail) - 1 - visLen(hint));
     row(composerTop + 1 + textRows, rail + ' '.repeat(pad) + fgOn('muted') + hint + fgOff() + ' ');

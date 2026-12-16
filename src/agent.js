@@ -1,5 +1,6 @@
 // agent.js: the loop. objective -> reason -> tool call -> observe real result -> repeat -> verify -> report.
 
+import { isAllowed } from './permissions.js';
 import { chat, normalizeContent } from './provider.js';
 import { TOOLS, runTool, shellRun, isDestructive, isReadOnlyTool, GIT_TOOL_DEFS, runGitTool } from './tools.js';
 import { fetchUrl, webSearch } from './web.js';
@@ -430,7 +431,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
           const m = mcpMap.get(call.function?.name);
           // an MCP tool can do anything on this machine, so it sits behind the
           // shell permission, not behind the network one
-          let mcpAllowed = cfg.permShell === 'allow' || hooks.approved?.has('shell') || hooks.approved?.has('mcp');
+          let mcpAllowed = isAllowed(cfg, hooks.approved, 'mcp');
           if (!mcpAllowed && canAsk) {
             const verdict = await hooks.onApprove('shell', 'MCP tool: ' + m.tool, input);
             if (verdict === 'always') hooks.approved?.add('mcp');
@@ -454,7 +455,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
           } else if (!def) {
             result = { output: `Unknown tool: ${call.function?.name}` };
           } else {
-            let allowedNow = !def.mutating || cfg.permEdit === 'allow' || hooks.approved?.has('edit');
+            let allowedNow = !def.mutating || isAllowed(cfg, hooks.approved, 'edit');
             if (!allowedNow && canAsk) {
               const verdict = await hooks.onApprove('edit', call.function?.name, input);
               if (verdict === 'always') hooks.approved?.add('edit');
@@ -463,14 +464,14 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
             result = allowedNow ? runGitTool(call.function?.name, input, cwd) : { output: `Denied: the user did not approve ${call.function?.name}.` };
           }
         } else if (call.function?.name === 'fetch_url') {
-          if (cfg.permNet === 'ask' && !hooks.approved?.has('net') && canAsk) {
+          if (!isAllowed(cfg, hooks.approved, 'net') && canAsk) {
             const verdict = await hooks.onApprove('net', 'fetch_url', input);
             if (verdict === 'always') hooks.approved?.add('net');
             if (!verdict) result = { output: 'Denied: the user did not approve network access.' };
           }
           if (!result) result = await fetchUrl(input.url, ctrl.signal, { allowLocal: cfg.netLocal === true });
         } else if (call.function?.name === 'web_search') {
-          if (cfg.permNet === 'ask' && !hooks.approved?.has('net') && canAsk) {
+          if (!isAllowed(cfg, hooks.approved, 'net') && canAsk) {
             const verdict = await hooks.onApprove('net', 'web_search', input);
             if (verdict === 'always') hooks.approved?.add('net');
             if (!verdict) result = { output: 'Denied: the user did not approve network access.' };
@@ -483,7 +484,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
             if (!def) {
               result = { output: `Unknown tool: ${call.function?.name}` };
             } else {
-            let allowedNow = !def.mutating || cfg.permShell === 'allow' || hooks.approved?.has('shell');
+            let allowedNow = !def.mutating || isAllowed(cfg, hooks.approved, 'shell');
             if (!allowedNow && canAsk) {
               const verdict = await hooks.onApprove('shell', call.function?.name, input);
               if (verdict === 'always') hooks.approved?.add('shell');
@@ -496,7 +497,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
           if (plan) result = { output: 'Refused: plan mode is read only. Switch to build mode with /build.' };
           else if (isDestructive(String(input.command ?? ''))) {
             result = { output: 'Refused: that command is destructive. Run it yourself if you are sure.' };
-          } else if (cfg.permShell !== 'allow' && !hooks.approved?.has('shell')) {
+          } else if (!isAllowed(cfg, hooks.approved, 'shell')) {
             const verdict = canAsk ? await hooks.onApprove('shell', 'shell', input) : true; // cannot ask: CI-style allow
             if (verdict === 'always') hooks.approved?.add('shell');
             if (!verdict) {
@@ -524,7 +525,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
             const name = call.function?.name;
             const isEdit = ['write_file', 'edit_file', 'delete_file', 'copy_file', 'move_file'].includes(name);
             let allowedNow = true;
-            if (isEdit && cfg.permEdit !== 'allow' && !hooks.approved?.has('edit')) {
+            if (isEdit && !isAllowed(cfg, hooks.approved, 'edit')) {
               const verdict = canAsk ? await hooks.onApprove('edit', name, input) : true; // cannot ask: CI-style allow
               if (verdict === 'always') hooks.approved?.add('edit');
               allowedNow = Boolean(verdict);
