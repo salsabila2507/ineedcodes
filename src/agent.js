@@ -119,7 +119,7 @@ function workerResultText(r) {
   return `Worker ${r.id} [${r.status}]: ${String(r.summary).slice(0, 800)}.${files}${cmds}`;
 }
 
-async function runWorker(cfg, spec, cwd, depth, hooks, parentSignal, meter) {
+async function runWorker(cfg, spec, cwd, depth, hooks, parentSignal, { meter, skipMemory }) {
   const roleName = ROLES[spec.input.role] ? spec.input.role : 'research';
   const role = ROLES[roleName];
   const objective = String(spec.input.objective ?? '')
@@ -141,6 +141,7 @@ async function runWorker(cfg, spec, cwd, depth, hooks, parentSignal, meter) {
       worker: { id: spec.id, role: roleName, prompt: role.prompt },
       parentSignal,
       meter,
+      skipMemory,
       modelOverride: cfg.models?.[roleName] ?? cfg.models?.worker ?? null
     });
     return { id: spec.id, role: roleName, status: res.aborted ? 'incomplete' : 'completed', summary: res.answer || '(no output)', files: res.changed, commands: res.ran };
@@ -381,7 +382,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
         });
         const runOne = async s => {
           hooks.onAgentStart?.(s.id, s.input);
-          const r = await runWorker(cfg, s, cwd, depth, hooks, ctrl.signal, meter);
+          const r = await runWorker(cfg, s, cwd, depth, hooks, ctrl.signal, { meter, skipMemory: extra.skipMemory });
           hooks.onAgentEnd?.(s.id, r);
           spawnResults.set(s.call.id, r);
         };

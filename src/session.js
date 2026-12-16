@@ -1734,7 +1734,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         if (!b.ok) { say(red('Boost failed: ' + b.error)); return; }
         lastBoost = b;
         say(cyan(`  ⚡ boost ${b.branch}`) + dim(` worktree at ${b.dir}`));
-        const res = await runObjective(state, objective, b.dir, [], { ...hooksForRun(), skipMemory: true });
+        const res = await runObjective(state, objective, b.dir, [], hooksForRun(), { skipMemory: true });
         pendingAnswers.length = 0;   // a stray "y" must not approve the next task
         say((res.aborted ? yellow('  ■ Stopped') : green('  ⚡ Boost task done')) + dim(` in ${b.branch}`));
         const c = boost.commitBoost(b.dir, 'boost: ' + objective.slice(0, 80));

@@ -71,3 +71,26 @@ test('rewrite usage reaches exact budget before next tool and lead request', asy
   assert.equal(result.stopReason, 'budget');
   assert.equal(fs.existsSync(path.join(dir, 'after.txt')), false);
 });
+
+test('skipMemory suppresses durable recall and storage for lead and writing workers', async t => {
+  const { ICMAdapter } = await import('../src/memory.js');
+  t.mock.method(ICMAdapter, 'recall', async () => '');
+  t.mock.method(ICMAdapter, 'store', async () => true);
+  backend(t, messages => {
+    if (messages.at(-1).role === 'tool') return { content: 'Saved sample notes' };
+    if (messages[0].content.includes('spawned by the lead agent')) return { tool_calls: [call('write_file', { path: 'worker.txt', content: 'worker' })] };
+    return { tool_calls: [call('spawn_agent', { role: 'implement', objective: 'Write sample worker note' }), call('write_file', { path: 'lead.txt', content: 'lead' })] };
+  });
+  const settings = { memory: true, permEdit: 'allow', humanize: false };
+  const before = process.env.INEED_NO_MEMORY;
+  delete process.env.INEED_NO_MEMORY;
+  try {
+    for (const [extra, expected] of [[{}, 2], [{ skipMemory: true }, 2]]) {
+      const res = await task(settings, {}, extra);
+      assert.equal(res.aborted, false);
+      assert.deepEqual([ICMAdapter.recall.mock.callCount(), ICMAdapter.store.mock.callCount()], [expected, expected]);
+    }
+  } finally {
+    if (before !== undefined) process.env.INEED_NO_MEMORY = before;
+  }
+});
