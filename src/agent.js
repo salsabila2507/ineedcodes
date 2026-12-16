@@ -553,7 +553,8 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
         if (!result || typeof result.output !== 'string') {
           return { output: `Error: the tool ${call.function?.name} did not produce a result.`, resultRendered };
         }
-        return { output: result.output.slice(0, 20_000), resultRendered };
+        const isFileRead = ['read_file', 'read_file_range'].includes(call.function?.name);
+        return { output: isFileRead ? result.output : result.output.slice(0, 20_000), resultRendered };
       };
       const safeCall = async call => {
         try {
