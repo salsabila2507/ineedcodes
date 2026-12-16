@@ -8,6 +8,7 @@ import * as readline from 'node:readline';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { clearConfig, normalize, saveConfig, addProvider, removeProvider, providerNames } from './config.js';
 import { switchProviderLive, isUnreachable, usesBuiltinGateway, recoveryPrompt } from './switch.js';
 import { runObjective, pushTurn, MAX_STEPS } from './agent.js';
@@ -191,6 +192,11 @@ function prettyModel(model) {
 // Context compaction (master prompt #32): when the saved conversation grows past the
 // cap, summarize the oldest half into a factual checkpoint and drop the raw turns.
 const COMPACT_CHARS = 24_000;
+function routeId(cfg) {
+  const agent = acpRoute(cfg.model);
+  const identity = agent ? ['acp', agent.agent.id, agent.model] : ['api', cfg.provider, cfg.baseUrl];
+  return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
+}
 async function compactHistory(cfg, history, hooks = {}) {
   const size = history.reduce((n, m) => n + (m.content?.length ?? 0) + 24, 0);
   if ((!hooks.force && size < COMPACT_CHARS) || history.length < 6) return history;
@@ -199,11 +205,12 @@ async function compactHistory(cfg, history, hooks = {}) {
   const old = history.slice(0, cut);
   const rest = history.slice(cut);
   const digest = old.map(m => `${m.role}: ${String(m.content ?? '').replaceAll('\n', ' ').slice(0, 160)}`).join('\n');
+  if (acpRoute(cfg.model)) return [{ role: 'user', content: '[local checkpoint]\n' + digest.slice(0, 1200) }, ...rest];
   try {
     const { chat } = await import('./provider.js');
     const msg = await chat({ ...cfg, reasoning: 'low' }, [
       { role: 'user', content: `Summarize this conversation into a factual checkpoint: goals, decisions, files touched, unresolved work. Max 12 lines. No prose flourish.\n---\n${digest.slice(0, 10_000)}` }
-    ]);
+    ], undefined, hooks.signal);
     const summary = String(msg.content ?? '').trim();
     if (summary.length > 20) {
       hooks.onNote?.(`compacted ${cut} turns into a checkpoint (${(size / 1000).toFixed(0)}k -> ${((summary.length + rest.reduce((n, m) => n + (m.content?.length ?? 0) + 24, 0)) / 1000).toFixed(0)}k chars)`);
@@ -271,10 +278,11 @@ function wrapPlain(t, width) {
   return out;
 }
 
-export async function startSession(cfg, { fresh = false, resume = null, resumeId = null } = {}) {
+export async function startSession(cfg, { fresh = false, resume = null, resumeId = null, resumeRoute = null } = {}) {
   const state = normalize(cfg);
   setTheme(state.theme);   // theme tokens color the whole TUI from the first paint
   let history = resume?.length ? [...resume] : [];
+  let historyRoute = resume?.length ? resumeRoute : routeId(state);
   let busy = false;
   let activeRun = null;
   let mode = state.mode;
@@ -489,12 +497,22 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
 
   function checkpoint(warn = say) {
     try {
-      sessionId = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, history });
+      sessionId = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, route: historyRoute, history });
       return sessionId;
     } catch (err) {
       warn(yellow('Session not saved: ' + err.message));
       return null;
     }
+  }
+
+  function bindHistory() {
+    const next = routeId(state);
+    if (historyRoute === next) return;
+    if (history.length) say(dim('  Different or unknown conversation route. Starting fresh; the old transcript stays local.'));
+    history = [];
+    historyRoute = next;
+    sessionId = null;
+    resetAgents();
   }
 
   function doExit() {
@@ -847,16 +865,6 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         say(fmtResultLine(lastToolName ?? '', out));
       },
       onText: t => { stop(); },
-      onFallback: (next, err) => {
-        stop();
-        if (err) {
-          // the failed agent's half answer must not run into the next one's
-          lastStreamedForHooks = '';
-          say(T.muted('  ◇ that agent could not finish (' + trunc(String(err.message ?? err), 50) + '), trying ') + T.text(next));
-        } else {
-          say(T.muted('  ◇ answered by ') + T.text(next));
-        }
-      },
       onAcpLine: line => {
         stop();
         // an agent names its tools in its own words: keep one screen line
@@ -955,6 +963,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   }
 
   async function runTask(input, retries = 0) {
+    bindHistory();
     busy = true;
     // plain terminal: text typed during the task repaints as "  > ..." on its
     // own line instead of the full session prompt (restored by plainPrompt)
@@ -1058,17 +1067,21 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         const lastGood = state.lastGood && state.lastGood !== state.model ? prettyModel(state.lastGood) : '';
         const a = (await ask(recoveryPrompt({ unreachable, lastGood }))).trim().toLowerCase();
         // awaited so finally does not clear busy/activeRun while the retry runs
-        if (a === 'm') { await pickModel(); retrying = true; return await runTask(input, retries + 1); }
+        const retry = async () => {
+          if (historyRoute !== routeId(state)) { bindHistory(); say(dim('  Task not forwarded. Enter a new task for this route.')); return; }
+          retrying = true; return await runTask(input, retries + 1);
+        };
+        if (a === 'm') { await pickModel(); return await retry(); }
         if (a === 'p') {
           const changed = await recoverProvider();
-          if (changed) { retrying = true; return await runTask(input, retries + 1); }
+          if (changed) return await retry();
           say(T.muted('  provider unchanged. Later: /provider or /provider add'));
         }
         if (a === 'l' && state.lastGood && state.lastGood !== state.model) {
           Object.assign(state, normalize({ ...state, model: state.lastGood }));
           try { saveConfig(state); } catch {}
           say(green('  Model: ' + state.model));
-          retrying = true; return await runTask(input, retries + 1);
+          return await retry();
         }
         if (a === 'r') { retrying = true; return await runTask(input, retries + 1); }
       }
@@ -1407,7 +1420,9 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       if (setting === 'baseurl' || setting === 'url') {
         const url = parts.slice(1).join(' ').trim();
         if (!/^https?:\/\//.test(url)) { say(red('  base URL must start with http:// or https://')); return; }
-        saveSettings({ baseUrl: url });
+        const changed = state.baseUrl !== url.replace(/\/+$/, '');
+        saveSettings({ baseUrl: url, apiKey: changed ? '' : state.apiKey });
+        if (changed) say(dim('  Old API key removed. Use /setup if the new endpoint needs a key.'));
         say(green('  base URL: ' + state.baseUrl) + T.muted('  (provider: ' + (state.provider || 'default') + ', model: ' + state.model + ')'));
         if (TUI) drawStatus();
         return;
@@ -1688,6 +1703,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       return afterTask();
     }
     if (input === '/compact') {
+      bindHistory();
       busy = true;
       say(dim('   Compacting conversation...'));
       const before = history.reduce((n, m) => n + (m.content?.length ?? 0) + 24, 0);
@@ -1874,6 +1890,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         const s = loadSession(codeArg);
         if (s?.history?.length) {
           history = s.history;
+          historyRoute = s.route ?? null;
           sessionId = s.id;
           renderHistory(s.history);
           say(green(`Resumed ${s.id} (${Math.floor(s.history.length / 2)} turns). Continue where we left off.`));
@@ -1900,6 +1917,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       const s = pick ? loadSession(pick.trim()) : list[0];
       if (s?.history?.length) {
         history = s.history;
+        historyRoute = s.route ?? null;
         sessionId = s.id;
         renderHistory(s.history);
         say(green(`Resumed ${s.id} (${Math.floor(s.history.length / 2)} turns). Continue where we left off.`));

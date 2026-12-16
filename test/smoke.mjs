@@ -2852,15 +2852,15 @@ if (process.platform !== 'win32') {
   }
 
   {
-    // the chosen agent dies mid-turn: the next installed agent finishes the task
+    // The chosen agent dies mid-turn. A second installed agent must not receive the task.
     const broken = fs.mkdtempSync(path.join(TMP, 'brokenbin-'));
     const shim = (name, mode) => fs.writeFileSync(path.join(broken, name),
       '#!/bin/sh\nFAKE_ACP_MODE=' + mode + ' exec "' + process.execPath + '" "' + path.join(ROOT, 'test', 'fixtures', 'fake-acp.mjs') + '"\n', { mode: 0o755 });
     shim('opencode', 'die');
     shim('goose', '');
     const { code, out } = await run(['acp', 'oc', 'finish this'], { fakePath: broken });
-    check('cli acp: a broken agent hands the same task to the next one',
-      code === 0 && out.includes('could not finish') && out.includes('ECHO:finish this'), out.slice(-400));
+    check('cli acp: a broken agent stops without forwarding the task',
+      code === 1 && out.includes('agent exited') && !out.includes('ECHO:finish this'), out.slice(-400));
   }
   {
     // an agent Google would only allow with a person at the keyboard is never a fallback

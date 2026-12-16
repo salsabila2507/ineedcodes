@@ -38,7 +38,7 @@ function writeCache(all) {
 // /model twice should not pay for a process and a handshake twice.
 export async function catalogFor(agentId, { cwd = process.cwd(), fresh = false } = {}) {
   const agent = findAgent(agentId);
-  if (!agent) return null;
+  if (!agent || agent.personOnly) return null;
   const cache = readCache();
   const hit = cache[agent.id];
   if (!fresh && hit && Array.isArray(hit.models) && Date.now() - (hit.at ?? 0) < DAY) return hit;
@@ -79,7 +79,7 @@ export async function catalogFor(agentId, { cwd = process.cwd(), fresh = false }
 
 // Every model of every agent this computer has, as model ids a session can pick.
 export async function acpModels({ cwd = process.cwd(), fresh = false } = {}) {
-  const found = detect().filter(a => a.found);
+  const found = detect().filter(a => a.found && !a.personOnly);
   const lists = await Promise.all(found.map(a => catalogFor(a.id, { cwd, fresh }).catch(() => null)));
   const out = [];
   found.forEach((agent, i) => {
@@ -158,15 +158,6 @@ export async function fallbackChain(model, { cwd = process.cwd(), fresh = false 
   }
   return chain;
 }
-
-// a failure that means "this agent cannot do it", as opposed to the user
-// cancelling or refusing, which must stop everything
-const triesAnother = err => {
-  if (!err) return false;
-  if (err.code === 'cancelled') return false;
-  if (err.retryWithAnotherAgent === false) return false;
-  return true;
-};
 
 // The lines an agent needs to pick up where the session is, short enough that it
 // does not re-read everything: what was asked, and how it was answered.
@@ -266,6 +257,7 @@ async function attempt({ model, text, cwd, hooks, signal, history, env }) {
   const route = acpRoute(model);
   if (!route) throw new Error('not an agent model: ' + model);
   const { agent, model: modelId } = route;
+  if (agent.personOnly) throw new Error(`Use ineed acp ${agent.short} directly in a terminal for a person-driven session.`);
   let answer = '';
   let touched = false;   // did the agent run or edit anything this turn?
   const onUpdate = update => {
@@ -337,42 +329,10 @@ async function attempt({ model, text, cwd, hooks, signal, history, env }) {
   }
 }
 
-// One turn, with the agent the user picked first. If that agent cannot finish,
-// the same task is tried on the next agent this machine has, and the user is told
-// which one answered: a broken agent should never be the end of the work.
-export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, signal, history = [], env, fallback = true }) {
-  // the chosen agent runs first, and the other agents are looked up only after it
-  // fails: probing every installed agent up front made every turn slow
-  const tried = [];
-  let queue = [model];
-  let last = null;
-  while (queue.length) {
-    const candidate = queue.shift();
-    tried.push(candidate);
-    try {
-      const result = await attempt({ model: candidate, text, cwd, hooks, signal, history, env });
-      // an interrupted turn is not a failure, and a turn that already ran tools or
-      // edited files must not be repeated somewhere else
-      const empty = !result.aborted && result.stopReason !== 'cancelled' && !result.touched
-        && !String(result.answer ?? '').trim();
-      if (empty) throw new Error('the agent finished without an answer');
-      if (tried.length > 1) hooks.onFallback?.(candidate, null);
-      return result;
-    } catch (err) {
-      last = err;
-      if (signal?.aborted || !triesAnother(err) || !fallback) throw err;
-      // the turn threw after it already ran a tool or edited a file: repeating it
-      // on another agent would edit the same file twice
-      if (err?.touched) throw err;
-      if (!queue.length) {
-        const chain = await fallbackChain(model, { cwd }).catch(() => [model]);
-        queue = chain.filter(c => !tried.includes(c));
-      }
-      if (!queue.length) throw err;
-      hooks.onFallback?.(queue[0], err);
-    }
-  }
-  throw last ?? new Error('no agent could run this');
+export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, signal, history = [], env }) {
+  const result = await attempt({ model, text, cwd, hooks, signal, history, env });
+  if (!result.aborted && result.stopReason !== 'cancelled' && !result.touched && !result.answer) throw new Error('the agent finished without an answer');
+  return result;
 }
 
 // A session reset (/clear, /new, /resume) must not keep talking to an agent that

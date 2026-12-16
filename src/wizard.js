@@ -287,7 +287,11 @@ export async function wizard(askIn, { fromCommand = false, save = true, modelSuf
           console.log(red('   Could not list models: ' + listErr.message));
         }
       } else if (/^b/i.test(choice)) {
-        baseUrl = await ask('   API base URL: ') || baseUrl;
+        const nextUrl = await ask('   API base URL: ') || baseUrl;
+        if (nextUrl.replace(/\/+$/, '') !== baseUrl.replace(/\/+$/, '')) {
+          apiKey = await ask('   Key for the new endpoint (empty = no key): ', { secret: true });
+        }
+        baseUrl = nextUrl;
         modelAlias = aliasFor(baseUrl);
         console.log(dim('   Testing again...'));
         try { models = await fetchModels({ baseUrl, apiKey, model: 'x', modelAlias }); } catch {}
