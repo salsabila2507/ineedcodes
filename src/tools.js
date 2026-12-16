@@ -242,7 +242,7 @@ export function runTool(name, input, cwd) {
       return { output: out.length ? out.join('\n') : '(empty)' };
     }
     if (name === 'read_file') {
-      if (isSecret(abs)) return { output: 'Refused: that looks like a secret file, and secrets never enter the model context.' };
+      if (isSecret(abs)) return { output: 'Refused: the file tool does not read credential paths.' };
       const st = fs.statSync(abs);
       if (st.isDirectory()) return { output: 'Error: that is a directory, use list_files.' };
       const text = fs.readFileSync(abs, 'utf8');
@@ -295,7 +295,7 @@ export function runTool(name, input, cwd) {
       return { output: out.length ? out.join('\n') : '(no matches)' };
     }
     if (name === 'write_file') {
-      if (isSecret(abs)) return { output: 'Refused: that path looks like a secret file, and secrets never enter or leave the model context.' };
+      if (isSecret(abs)) return { output: 'Refused: the file tool does not write credential paths.' };
       if (typeof input.content !== 'string') {
         return { output: 'Error: write_file needs a "content" string. Nothing was written.' };
       }
@@ -330,7 +330,7 @@ export function runTool(name, input, cwd) {
       return { output: `Deleted ${path.relative(cwd, abs)}.` };
     }
     if (name === 'read_file_range') {
-      if (isSecret(abs)) return { output: 'Refused: that looks like a secret file, and secrets never enter the model context.' };
+      if (isSecret(abs)) return { output: 'Refused: the file tool does not read credential paths.' };
       const all = fs.readFileSync(abs, 'utf8').split('\n');
       const rawOffset = Number(input.offset ?? 1);
       const rawLimit = Number(input.limit ?? 200);

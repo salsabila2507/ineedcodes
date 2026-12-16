@@ -184,9 +184,9 @@ without the slash: `help`, `status`, `provider`, `model`, `perm auto`, `cls` (cl
 
 ## Safety, in plain words
 
-- The agent works **inside the folder you started it in**. Files outside it are refused.
-- `.env`, `.ssh/`, and `.git/` are never read or written, so keys cannot leak into the model.
-- Destructive commands (`rm -rf`, `git reset --hard`, `git clean`, force push, `curl ... | sh`) are blocked. You run those yourself.
+- Built-in file tools are limited to the project folder. They refuse paths such as `.env`, SSH keys and `.git/` internals. They do not detect every secret in ordinary source files, logs or pasted text.
+- **The shell is not a sandbox.** Shell commands, background processes and external tools run with your OS account's access. A working directory is just a starting directory; programs can access other files, the network and inherited environment variables. Tool output can be sent to your model provider. Some destructive command patterns are refused; this is not OS-level isolation.
+- For untrusted projects or unattended jobs, use a disposable container or VM with just the project mounted, a minimal environment and restricted network access. Do not mount your home directory or forward unrelated credentials.
 - Edits and shell commands ask first: `[y] once (Enter)`, `[a] this session`, `[s] always (save)`, `[n] no`. Pressing Enter approves once by default.
 - One-shot runs (`ineed "task"`) without a terminal run unattended, and they say so before starting.
 
@@ -238,11 +238,13 @@ Everything lives in `~/.ineedcodes/config.json`. The guided menus (`/config`, `/
 | `mode` | `build` | `plan` is read-only |
 | `models` | `{}` | per-role model ids for sub-agents, e.g. `{"research": "gpt-4o-mini"}` |
 | `searchUrl` | none | search endpoint template with `{query}` for `web_search` |
-| `tui` | auto | force the full-screen interface on or off |
+| `tui` | auto | prefer full screen (`true`) or turn it off (`false`); full screen requires both input and output to be terminals, and `NO_COLOR=1` disables it |
 | `theme` | `dark` | `light`, `mono`, `nord`, `dracula`, `synthwave` |
 
 Environment variables win over the file: `INEED_BASE_URL`, `INEED_API_KEY`, `INEED_MODEL`,
 `INEED_MAX_STEPS`, `INEED_TOKEN_BUDGET`. Useful for CI or a one-off run with no config at all.
+
+`NO_COLOR=1` suppresses colors, not interactive cursor movement. For a plain session log, pipe input and redirect output, e.g. `printf '/help\n/exit\n' | ineed > session.log` (POSIX shell).
 
 ## How it works
 
@@ -306,8 +308,7 @@ Project skills override global ones with the same name. List them with `/skills`
 
 #### Optional security pack
 
-An optional gated security / pentest skill pack lives in this repository under
-[`optional/skills-security/`](optional/skills-security/). It is **not** shipped
+An optional gated security / pentest skill pack lives in the source repository. It is **not** shipped
 in the npm package, **not** auto-installed, and **not** visible to the agent by
 default.
 
@@ -317,7 +318,7 @@ ineed unlock          # set your own keyword that reveals gated skills
 ```
 
 Mention that keyword in a task (or in `/skills`) to reveal them. Use only on
-systems you are authorized to test. See [`optional/skills-security/README.md`](optional/skills-security/README.md).
+systems you are authorized to test. See the [distribution notes in the source repository](https://github.com/salsabila2507/ineedcodes/blob/f564e44b115ee321198b01f466c0e9047b5051b6/optional/skills-security/README.md).
 
 ### Project instructions
 
@@ -337,11 +338,7 @@ Restart ineed, and every tool from that server is callable. Check what is loaded
 
 ### Safety
 
-- Secrets (.env, ssh keys, pem files) never enter the model context.
-- Destructive shell commands are refused.
-- Everything is jailed to your working directory.
-- Edits and shell commands ask for your approval first (`/perm auto` relaxes this).
-- Plan mode lets you preview intent before any change.
+File-tool restrictions are not a jail for shell commands, processes or external agents. Review the [permission and isolation limits](#safety-in-plain-words) before enabling unattended work.
 
 ## Works with any provider
 
