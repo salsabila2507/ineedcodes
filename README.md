@@ -87,13 +87,11 @@ both offer appears once.
 }
 ```
 
-Off by default: without it the model list is exactly what the provider sends.
-If you already have a multi-upstream gateway saved in your config (including a
-pasted `https://api.ineed.codes/v1` URL), `modelAlias` is applied automatically
-for that base URL so its models show under one namespace. First-run setup does
-not default to that gateway; bring your own provider and key.
-
-Environment variables override the config file entirely (no config needed): `INEED_BASE_URL`, `INEED_API_KEY`, `INEED_MODEL`, `INEED_MAX_STEPS`, `INEED_TOKEN_BUDGET`.
+Off by default: without an alias the list is exactly what the provider sends.
+The setup wizard supplies an alias for the recognized built-in gateway URL;
+it does not infer aliases for other URLs. First-run setup does not default to
+that gateway; bring your own provider and key. See [Settings](#settings) for
+process-only overrides.
 
 ## Use
 
@@ -229,8 +227,32 @@ requested, or a JSON body with stream trailers attached.
 
 ## Settings
 
-Everything lives in `~/.ineedcodes/config.json`. The guided menus (`/config`, `/status`,
-`/provider`, `/model`) cover all of it; the table is for when you want to set something once.
+`/config` (also `pengaturan`) saves the 11 common choices: three permissions,
+work mode, answer length, memory, natural wording, thinking effort, theme, model,
+and model-list filter. `/status` reports the current session; it is not an editor.
+For a direct change, use `/config <setting> <value>`:
+
+| setting | value |
+|---|---|
+| `model`, `mode`, `reasoning` | model ID, `build`/`plan`, `low`/`high`, respectively |
+| `depth`, `theme` | `short`/`normal`/`deep`; theme name from `/theme` |
+| `memory`, `humanizer` | `on`/`off` |
+| `edit`, `shell`, `net` | `ask`/`allow` |
+| `models` (or `modelsuffix`) | comma-separated endings for the **picker**, not worker models; `off` clears |
+| `baseurl` (or `url`) | active provider's HTTP(S) endpoint |
+| `searchurl` | search template containing `{query}`; `off` clears |
+
+`/config model`, `/config models`, and `/config searchurl` without a value
+show the current value without writing. `/model` opens the picker; `/model <id>`
+sets an ID directly. `/plan` and `/build` save the mode. For credentials use
+`/provider add`; the menu only reports whether a key is set, never the value.
+
+Settings without a menu or setter (for example `maxSteps`, `maxWorkers`,
+`parallelReads`, `models`, and `stream`) go in `~/.ineedcodes/config.json`
+(`INEED_CONFIG_DIR` changes the directory). Edit with the session closed and
+restart. `providers` holds named profiles; `baseUrl`, `apiKey`, `model` and
+`modelAlias` at the top level mirror the active profile and override its entries
+on load. If editing an active profile by hand, keep the mirror in sync.
 
 | key | default | what it does |
 |---|---|---|
@@ -241,8 +263,8 @@ Everything lives in `~/.ineedcodes/config.json`. The guided menus (`/config`, `/
 | `maxWorkers` | `4` | read-only sub-agents that may run at the same time (max 8) |
 | `parallelReads` | `6` | read-only tool calls that may run at the same time (max 8) |
 | `permEdit` | `ask` | `ask` before editing files, `allow` to stop asking |
-| `permShell` | `ask` | `ask` before running commands, `allow` to stop asking |
-| `permNet` | `allow` | `ask` before fetching web pages or using MCP tools |
+| `permShell` | `ask` | approval for shell commands, mutating background-process tools and MCP calls |
+| `permNet` | `allow` | approval for `fetch_url` and `web_search` when a prompt is available; not MCP or a network sandbox |
 | `humanize` | `true` | run the copy pass on written html/md, leaving code blocks alone (adds a model call per file) |
 | `memory` | `true` | remember durable facts between sessions |
 | `mcp` | `true` | load configured MCP servers and their tools |
@@ -251,11 +273,21 @@ Everything lives in `~/.ineedcodes/config.json`. The guided menus (`/config`, `/
 | `mode` | `build` | `plan` is read-only |
 | `models` | `{}` | per-role model ids for sub-agents, e.g. `{"research": "gpt-4o-mini"}` |
 | `searchUrl` | none | search endpoint template with `{query}` for `web_search` |
+| `netLocal` | `false` | allow `fetch_url` and searches to access local/private addresses |
+| `stream` | `false` | request streaming chat responses |
+| `mouse` | `true` | capture the mouse in the full-screen UI; `/mouse` toggles |
+| `modelSuffix` | empty | comma-separated model-list endings; does not change the active model |
+| `lastGood` | empty | managed by the session: last model that completed a task, offered for recovery |
+| `servePort`, `serveToken` | `7777`, empty | local HTTP listening port and optional token |
+| `telegramToken`, `telegramChats` | empty | bot token and comma-separated allowed chat IDs; empty list allows no chats |
 | `tui` | auto | prefer full screen (`true`) or turn it off (`false`); full screen requires both input and output to be terminals, and `NO_COLOR=1` disables it |
 | `theme` | `dark` | `light`, `mono`, `nord`, `dracula`, `synthwave` |
 
-Environment variables win over the file: `INEED_BASE_URL`, `INEED_API_KEY`, `INEED_MODEL`,
-`INEED_MAX_STEPS`, `INEED_TOKEN_BUDGET`. Useful for CI or a one-off run with no config at all.
+`INEED_BASE_URL`, `INEED_API_KEY`, `INEED_MODEL`, `INEED_MAX_STEPS` and
+`INEED_TOKEN_BUDGET` override only their matching fields for this process.
+Base URL and model are sufficient without a file for a provider that needs no key.
+The service tokens have different precedence: `--token`, then the saved service
+token, then `INEED_SERVE_TOKEN` or `INEED_TELEGRAM_TOKEN`.
 
 `NO_COLOR=1` suppresses colors, not interactive cursor movement. For a plain session log, pipe input and redirect output, e.g. `printf '/help\n/exit\n' | ineed > session.log` (POSIX shell).
 
