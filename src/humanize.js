@@ -140,12 +140,12 @@ function renderCopy(html, spans, lines) {
   return out;
 }
 
-async function humanizeWithModel(cfg, text, kind, signal) {
+async function humanizeWithModel(cfg, text, kind, signal, request = chat) {
   const prompt = (kind === 'html'
     ? `Below is the text content of an HTML page. Rewrite ONLY the marketing copy so it reads like a human wrote it: drop AI cliches ("game-changer", "cutting-edge", "unlock", "seamless"), filler openers, and excessive enthusiasm. Never use em dashes. Keep the message, facts, product names, numbers, and the original language exactly. Reply with ONLY the rewritten text, same line structure. If nothing needs changing, reply with the text unchanged.`
     : `Rewrite the text below so it reads like a human wrote it: drop AI cliches and filler, keep it natural and direct. Never use em dashes. Keep the message, facts, names, numbers, and language exactly. Keep the same line structure. Reply with ONLY the rewritten text. If nothing needs changing, reply with it unchanged.`)
     + `\n---\n${text}`;
-  const msg = await chat({ ...cfg, reasoning: 'low' }, [{ role: 'user', content: prompt }], undefined, signal);
+  const msg = await request({ ...cfg, reasoning: 'low' }, [{ role: 'user', content: prompt }], undefined, signal);
   const out = String(msg.content ?? '').trim();
   return out || text;
 }
@@ -192,12 +192,12 @@ export async function humanizeFile(cfg, absPath, signal, hooks = {}) {
   if (cfg?.apiKey && !hooks.skipModel && !md?.hasCode) {
     try {
       if (isHtml) {
-        const rewritten = await humanizeWithModel(cfg, lines.join('\n'), kind, signal);
+        const rewritten = await humanizeWithModel(cfg, lines.join('\n'), kind, signal, hooks.chat);
         const replacements = rewritten.split(/\r?\n/).map(line => applyRules(line.trim()));
         if (replacements.length === spans.length && replacements.every(Boolean)) next = renderCopy(src, spans, replacements);
         else hooks.onNote?.('humanizer model pass skipped: reply looked wrong');
       } else {
-        const rewritten = await humanizeWithModel(cfg, next, kind, signal);
+        const rewritten = await humanizeWithModel(cfg, next, kind, signal, hooks.chat);
         if (rewritten.length < Math.max(20, next.length * 0.4)) {
           hooks.onNote?.('humanizer model pass skipped: reply looked wrong');
         } else if (!keepsFacts(next, rewritten)) {

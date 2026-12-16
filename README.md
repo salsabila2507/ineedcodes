@@ -224,7 +224,7 @@ Everything lives in `~/.ineedcodes/config.json`. The guided menus (`/config`, `/
 | `provider` | `default` | which saved provider is active |
 | `model` | from setup | model id sent to the provider |
 | `maxSteps` | `100` | how many model rounds one task may take (5-200) |
-| `tokenBudget` | `0` (off) | stop a task after this many tokens, so a runaway loop cannot spend your quota silently |
+| `tokenBudget` | `0` (off) | stop new requests once provider-reported tokens reach this task total (lead, workers and wording passes); not a hard cost cap: in-flight replies can overshoot and providers may omit usage |
 | `maxWorkers` | `4` | read-only sub-agents that may run at the same time (max 8) |
 | `parallelReads` | `6` | read-only tool calls that may run at the same time (max 8) |
 | `permEdit` | `ask` | `ask` before editing files, `allow` to stop asking |
