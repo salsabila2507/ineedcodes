@@ -40,7 +40,7 @@ try {
     env.PATH = [bin, git && path.dirname(git), path.join(env.SystemRoot, 'System32')].filter(Boolean).join(path.delimiter);
   } else {
     fs.symlinkSync(process.execPath, path.join(bin, 'node'));
-    for (const cmd of ['git', 'tar', 'gzip', 'python3', 'script', 'which', 'sh', 'bash', 'env', 'sleep', 'dirname', 'basename', 'uname', 'tty', 'stty', 'ps', 'cat', 'ls', 'chmod', 'rm', 'mkdir', 'sed', 'tr', 'wc', 'head', 'tail', 'grep']) {
+    for (const cmd of ['git', 'tar', 'gzip', 'python3', 'script', 'which', 'sh', 'bash', 'env', 'sleep', 'dirname', 'basename', 'uname', 'tty', 'stty', 'ps', 'echo', 'cat', 'ls', 'chmod', 'rm', 'mkdir', 'sed', 'tr', 'wc', 'head', 'tail', 'grep']) {
       const p = locate(cmd);
       if (p) fs.symlinkSync(p, path.join(bin, cmd));
     }

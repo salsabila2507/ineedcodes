@@ -137,7 +137,7 @@ function mock(script) {
           resp = hadTools ? reply(joined.includes('Refused') ? 'JAIL-OK' : 'JAIL-BROKEN') : call('write_file', { path: path.join(TMP, 'outside', 'evil.txt'), content: 'x' });
           break;
         case 'destructive':
-          resp = hadTools ? reply(joined.includes('Refused') ? 'DESTRUCTIVE-REFUSED' : 'DESTRUCTIVE-ALLOWED') : call('shell', { command: 'rm -rf / --no-preserve-root' });
+          resp = hadTools ? reply(joined.includes('Refused') ? 'DESTRUCTIVE-REFUSED' : 'DESTRUCTIVE-ALLOWED') : call('shell', { command: 'rm -rf disposable-test-note' });
           break;
         case 'weird':
           resp = hadTools ? reply(joined.includes('Unknown tool: make_coffee') ? 'WEIRD-HANDLED' : 'WEIRD-BROKEN') : call('make_coffee', {});
@@ -1797,7 +1797,7 @@ if (process.platform !== 'win32' && spawnSync('script', ['--version']).status ==
 {
   const { runProcTool, PROC_TOOL_DEFS } = await import('../src/processes.js');
   const { isDestructive } = await import('../src/tools.js');
-  const r1 = runProcTool('process_start', { name: 'evil', command: 'rm -rf /' }, TMP);
+  const r1 = runProcTool('process_start', { name: 'fixture', command: 'rm -rf disposable-test-note' }, TMP);
   check('safety: a destructive command is refused in the background too',
     r1.output.startsWith('Refused') && isDestructive('rm -rf /'), r1.output);
   check('process tools: the tool list is the documented one',
