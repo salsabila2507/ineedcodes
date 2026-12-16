@@ -288,17 +288,18 @@ if (args[0] === 'acp') {
   const endLine = () => { if (printed && !printed.endsWith('\n')) process.stdout.write('\n'); printed = ''; };
   const onPermission = async params => {
     const options = params?.options ?? [];
-    const allow = options.find(o => o.kind === 'allow_once') ?? options.find(o => o.kind === 'allow_always');
+    const once = options.find(o => o.kind === 'allow_once');
     const always = options.find(o => o.kind === 'allow_always');
-    const reject = options.find(o => o.kind === 'reject_once') ?? options.find(o => o.kind === 'reject_always');
-    if (autoAllow) return (always ?? allow)?.optionId ?? null;
+    const reject = options.find(o => o.kind === 'reject_once');
+    if (autoAllow) return once?.optionId ?? reject?.optionId ?? null;
     // nobody to ask (piped input): refuse rather than allow silently
     if (!ask) return reject?.optionId ?? null;
     endLine();
     const what = params?.toolCall?.title ?? params?.toolCall?.kind ?? 'a tool';
-    const reply = (await ask(yellow('  Allow: ' + what + '?') + dim(always ? ' [y = yes, a = always, N = no]' : ' [y/N]'), { fresh: true, onEof: 'n' })).trim().toLowerCase();
+    const choices = [once && 'y = once', always && 'a = always', 'N = no'].filter(Boolean).join(', ');
+    const reply = (await ask(yellow('  Allow: ' + what + '?') + dim(' [' + choices + ']'), { fresh: true, onEof: 'n' })).trim().toLowerCase();
     if (always && (reply === 'a' || reply === 'always' || reply === 'selalu')) return always.optionId;
-    if (['y', 'yes', 'ya', 'iya'].includes(reply)) return allow?.optionId ?? null;
+    if (['y', 'yes', 'ya', 'iya'].includes(reply)) return once?.optionId ?? null;
     return reject?.optionId ?? null;
   };
   // a tool line must not spend the whole width on a path: drop this folder's

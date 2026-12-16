@@ -284,23 +284,21 @@ async function attempt({ model, text, cwd, hooks, signal, history, env }) {
       try { pick = await hooks.onPermission(params); } catch { pick = null; }
       return options.find(o => o.optionId === pick)?.optionId ?? null;
     }
-    // the saved permissions mean the same here as inside ineed's own agent
-    if (hooks.acpAutoAllow) return (options.find(o => o.kind === 'allow_always') ?? options.find(o => o.kind === 'allow_once'))?.optionId ?? null;
-    const always = options.find(o => o.kind === 'allow_always');
     const once = options.find(o => o.kind === 'allow_once');
-    const reject = options.find(o => o.kind === 'reject_once') ?? options.find(o => o.kind === 'reject_always');
+    const reject = options.find(o => o.kind === 'reject_once');
     // the title is the agent's own words: keep it on one screen line, since it is
     // shown in the approval prompt untruncated
     const full = String(params?.toolCall?.title ?? 'a tool');
     const title = full.length > 60 ? full.slice(0, 59) + '…' : full;
     const kind = String(params?.toolCall?.kind ?? '');
     const category = /edit|write|move|copy/i.test(kind) ? 'edit' : 'shell';
-    const verdict = hooks.onApprove
-      ? await hooks.onApprove(category, title, {})
-      : 'always';
-    if (verdict === 'always') return (always ?? once)?.optionId ?? null;
-    if (verdict) return once?.optionId ?? always?.optionId ?? null;
-    return reject?.optionId ?? null;
+    // Session grants stay in ineed so a subsequent /perm safe can revoke them.
+    if (!once) {
+      hooks.onAcpLine?.('Permission denied: ' + title + ' has no allow-once option.');
+      return reject?.optionId ?? null;
+    }
+    const verdict = hooks.isAllowed?.(category) || await hooks.onApprove?.(category, title, {});
+    return (verdict === true || verdict === 'always' ? once : reject)?.optionId ?? null;
   };
   const before = snapshot(cwd);
   // the user can interrupt while the agent is still starting up: the listener is

@@ -139,9 +139,7 @@ export function startAgent({ command, args = [], cwd, env = process.env, onUpdat
       const turn = permissionChain.then(async () => {
         if (cancelled) return;
         try {
-          pick = onPermission
-            ? await onPermission(params)
-            : (options.find(o => o.kind === 'allow_always') ?? options.find(o => o.kind === 'allow_once'))?.optionId;
+          pick = await onPermission?.(params) ?? null;
         } catch { pick = null; }
       });
       permissionChain = turn;

@@ -2819,7 +2819,7 @@ if (process.platform !== 'win32') {
   cfgWith('allow');
   {
     const { code, out } = await run(['acp', 'opencode', 'go'], { fakePath: bin, env: { FAKE_ACP_LOG: logFile } });
-    check('cli acp: permissions set to allow in /config answer allow_always', code === 0 && out.includes('PERM:ok-always'), out);
+    check('cli acp: auto-allow answers each request without granting a permanent agent permission', code === 0 && out.includes('PERM:ok-once'), out);
   }
   {
     fs.writeFileSync(path.join(bin, 'agy'), '#!/bin/sh\nexec "' + process.execPath + '" "' + path.join(ROOT, 'test', 'fixtures', 'fake-acp.mjs') + '"\n', { mode: 0o755 });

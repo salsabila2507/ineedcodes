@@ -930,7 +930,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         return false;
       },
       approved,
-      acpAutoAllow: state.permEdit === 'allow' && state.permShell === 'allow',
+      isAllowed: category => isAllowed(state, approved, category),
       onRunStart: c => { activeRun = c; },
       onRunEnd: () => { activeRun = null; stop(); }
     };
