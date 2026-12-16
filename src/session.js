@@ -284,7 +284,6 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   const effective = cat => isAllowed(state, approved, cat) ? 'allow' : 'ask';
   const pendingLines = [];
   const steerQueue = [];      // notes typed while a task runs, injected mid-task
-  const pendingAnswers = [];  // y/n typed before a question appeared, for that question
 
   // Full-screen TUI: great in ANSI terminals (Linux/macOS/Windows Terminal), but
   // legacy Windows consoles garble alt-screen sequences. On win32 the TUI turns on
@@ -413,7 +412,18 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   let rlClosed = false;   // set when readline has closed (EOF) but a task still runs
   // Paste coalescing works on any real terminal (Windows consoles included).
   // Pipes and tests keep the exact line-by-line behavior.
-  const ask = makeInput(rl, process.stdout.isTTY ? dispatchLine : (l => { ask.hold(l); pumpHeld(); }), p => { askPending = p; if (!p) pumpHeld(); });
+  const readAnswer = makeInput(rl, process.stdout.isTTY ? dispatchLine : (l => { ask.hold(l); pumpHeld(); }), p => { askPending = p; if (!p) pumpHeld(); });
+  const ask = Object.assign((q, opts = {}) => {
+    let staleComposer = false;
+    if (opts.fresh && TUI) {
+      staleComposer = Boolean(pasteCapture || stagedPaste || typedAhead);
+      if (pasteCapture) pasteCapture.discard = true;
+      stagedPaste = ''; typedAhead = '';
+      if (menuOpen) clearMenu();
+    }
+    const answer = readAnswer(q, opts);
+    return staleComposer ? answer.then(() => opts.onEof ?? '') : answer;
+  }, readAnswer);
   if (TUI) rl._writeToOutput = s => { if (askPending) process.stdout.write(s); };
   // EOF (Ctrl+D or closed pipe): exit cleanly, unless a task is still running
   rl.on('close', () => {
@@ -887,6 +897,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         drainSteer: () => steerQueue.splice(0),
       onSteer: list => { for (const s of list) say(T.warning('  ↳ steer: ') + T.text(s)); },
       onApprove: async (cat, name, input2) => {
+        if (ask.busy()) return false;
         stop();
         // show what will actually happen: the path or the command, not a slice of JSON
         const detail = input2?.command ? String(input2.command)
@@ -896,9 +907,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         const overwrites = (name === 'write_file' || name === 'copy_file' || name === 'move_file') && input2?.path
           && fs.existsSync(path.resolve(process.cwd(), String(input2.path))) ? T.warning('  (overwrites an existing file)') : '';
         say(T.warning('  ⚠ approval needed') + ' ' + T.command(name) + (detail ? T.muted(' ' + detail) : '') + overwrites);
-        const a = pendingAnswers.length
-          ? pendingAnswers.shift()
-          : await ask('     [y] once (Enter) · [a] this session · [s] always (save) · [n] no: ', { onEof: 'n' });
+        const a = await ask('     [y] once (Enter) · [a] this session · [s] always (save) · [n] no: ', { fresh: true, onEof: 'n' });
         const c = a.trim().toLowerCase();
         if (c === 's' || c === 'save' || c === 'simpan') {
           setPermissions(state, approved, { [permissionKeys[cat]]: 'allow' });
@@ -1052,9 +1061,6 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       stopSpinner();
       busy = false;
       activeRun = null;
-      // an answer typed during a task that never asked a question must not
-      // survive to approve something later: only this turn may use it
-      pendingAnswers.length = 0;
       if (!retrying) await afterTask();
     }
   }
@@ -1260,7 +1266,6 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     },
     '/clear': async () => {
       resetAgents();
-      pendingAnswers.length = 0;   // an agent that remembers the old conversation must go too
       history = [];
       chatLines.length = 0;   // what is on screen is part of the conversation
       resetStream();
@@ -1269,7 +1274,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         const savedId = sessionId;
         sessionId = null;
         const { deleteSession } = await import('./sessions.js');
-        const answer = (await ask('  Also delete the saved copy on disk? [y/N] ')).trim().toLowerCase();
+        const answer = (await ask('  Also delete the saved copy on disk? [y/N] ', { fresh: true, onEof: 'n' })).trim().toLowerCase();
         if (answer === 'y' || answer === 'yes') {
           say(dim(deleteSession(savedId) ? 'Conversation and its saved copy are gone.' : 'Chat cleared here. Could not delete the saved copy.'));
         } else {
@@ -1309,11 +1314,8 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     }
       // a provider wizard is asking: the line is its answer, never a steer note
       if (setupActive) { ask.feed(input); return; }
-      // "y" typed at an approval that has not been drawn yet used to become a steer
-      // note, so the question then saw nothing and denied: keep it for the question
       if (/^(y|ya|yes|n|no|tidak|batal|cancel|a|s|always|semua|save|simpan)$/i.test(input)) {
-        pendingAnswers.push(input);
-        say(T.muted('  noted "' + input + '": it answers the next question'));
+        say(T.muted('  Wait for the approval question, then answer it.'));
         return;
       }
       if (input.startsWith('/')) { pendingLines.push(input); return; }
@@ -1468,7 +1470,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       if (head === 'remove') {
         if (!parts[1]) { say(T.muted('  usage: /provider remove <name>')); return; }
         if (!state.providers[parts[1]]) { say(red(`  No provider named ${parts[1]}.`)); return; }
-        const ok = (await ask(`   remove provider "${parts[1]}" and its key? [y/N] `)).trim().toLowerCase();
+        const ok = (await ask(`   remove provider "${parts[1]}" and its key? [y/N] `, { fresh: true, onEof: 'n' })).trim().toLowerCase();
         if (ok !== 'y' && ok !== 'yes') { say(T.muted('   cancelled.')); return; }
         const next = removeProvider(state, parts[1]);
         if (!next) { say(red(`  No provider named ${parts[1]}.`)); return; }
@@ -1748,7 +1750,6 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         lastBoost = b;
         say(cyan(`  ⚡ boost ${b.branch}`) + dim(` worktree at ${b.dir}`));
         const res = await runObjective(state, objective, b.dir, [], hooksForRun(), { skipMemory: true });
-        pendingAnswers.length = 0;   // a stray "y" must not approve the next task
         say((res.aborted ? yellow('  ■ Stopped') : green('  ⚡ Boost task done')) + dim(` in ${b.branch}`));
         const c = boost.commitBoost(b.dir, 'boost: ' + objective.slice(0, 80));
         if (c && c.empty && c.ignored?.length) {
@@ -1779,7 +1780,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
           say(T.muted('  ── boost changes ──'));
           if (d.stat) say(T.muted('  ' + trunc(String(d.stat).split('\n').pop() ?? '', 100)));
           for (const f of d.files) say('  ' + T.path(f));
-          const a = await ask(`   [y] merge into ${boost.currentBranch(process.cwd())} · [n] keep worktree: `);
+          const a = await ask(`   [y] merge into ${boost.currentBranch(process.cwd())} · [n] keep worktree: `, { fresh: true, onEof: 'n' });
           if (/^y/i.test(a.trim())) {
             const m = boost.mergeBoost(process.cwd(), b.branch);
             if (m.ok) { say(green('Merged into your branch.')); boost.cleanupBoost(process.cwd(), b.dir, b.branch); lastBoost = null; }
@@ -1836,7 +1837,6 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     }
     if (input === '/new') {
       resetAgents();
-      pendingAnswers.length = 0;
       let code = null;
       if (history.length) {
         code = checkpoint();
@@ -1852,7 +1852,6 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     }
     if (input === '/resume' || input.startsWith('/resume ')) {
       resetAgents();
-      pendingAnswers.length = 0;
       const codeArg = input === '/resume' ? '' : input.slice(8).trim();
       busy = true;
       const list = listSessions();
@@ -2536,7 +2535,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   const finishPaste = () => {
     if (pasteGuard) { clearTimeout(pasteGuard); pasteGuard = null; }
     if (!pasteCapture) return;
-    const raw = pasteCapture.text;
+    const raw = pasteCapture.discard ? '' : pasteCapture.text;
     pasteCapture = null;
     const clean = String(raw)
       .replace(/\r\n?/g, '\n')                          // normalize newlines

@@ -296,7 +296,7 @@ if (args[0] === 'acp') {
     if (!ask) return reject?.optionId ?? null;
     endLine();
     const what = params?.toolCall?.title ?? params?.toolCall?.kind ?? 'a tool';
-    const reply = (await ask(yellow('  Allow: ' + what + '?') + dim(always ? ' [y = yes, a = always, N = no]' : ' [y/N]'))).trim().toLowerCase();
+    const reply = (await ask(yellow('  Allow: ' + what + '?') + dim(always ? ' [y = yes, a = always, N = no]' : ' [y/N]'), { fresh: true, onEof: 'n' })).trim().toLowerCase();
     if (always && (reply === 'a' || reply === 'always' || reply === 'selalu')) return always.optionId;
     if (['y', 'yes', 'ya', 'iya'].includes(reply)) return allow?.optionId ?? null;
     return reject?.optionId ?? null;
@@ -579,21 +579,14 @@ if (args[0] === '--child') {
       console.log(dim('  Run ineed in a terminal if you want to approve each step.'));
     }
     const { makeInput } = await import('./ui.js');
-    let rl = null;
-    let readAnswer;
-    const ask = async q => {
-      if (!rl) {
-        const readlineMod = await import('node:readline');
-        rl = readlineMod.createInterface({ input: process.stdin, output: process.stdout });
-        readAnswer = makeInput(rl);
-      }
-      return readAnswer(q, { onEof: 'n' });
-    };
+    const { createInterface } = await import('node:readline');
+    const rl = canAsk ? createInterface({ input: process.stdin, output: process.stdout }) : null;
+    const ask = rl && makeInput(rl, () => {});
     let interrupted = null;
     let lastProgressAt = 0;
     let runCtl = null;   // Ctrl+C has to reach the running task, not just the print
     let sigints = 0;
-    process.on('SIGINT', () => {
+    const onInterrupt = () => {
       sigints++;
       // the terminal sends one, the parent forwards another: only the third is
       // a real "I do not care about the report", the second must still print it
@@ -602,7 +595,9 @@ if (args[0] === '--child') {
       interrupted = 2;
       if (runCtl) { try { runCtl.abort('user'); } catch {} }
       console.log('\n' + yellow('Stopping...') + dim(' (report below)'));
-    });
+    };
+    process.on('SIGINT', onInterrupt);
+    rl?.on('SIGINT', onInterrupt);
     const res = await runObjective(cfg, task, process.cwd(), [], {
       onTodos: list => {
         const mark = s => s === 'completed' ? green('✔') : s === 'in_progress' ? cyan('▸') : dim('○');
@@ -626,7 +621,7 @@ if (args[0] === '--child') {
       approved,
       onApprove: async (cat, name, input) => {
         if (!canAsk) return true;
-        const a = (await ask(`  allow ${name}${input?.command ? ': ' + String(input.command).slice(0, 90) : input?.path ? ': ' + input.path : ''}? [y] once (Enter) · [a] allow all this run · [n] no: `)).trim().toLowerCase();
+        const a = (await ask(`  allow ${name}${input?.command ? ': ' + String(input.command).slice(0, 90) : input?.path ? ': ' + input.path : ''}? [y] once (Enter) · [a] allow all this run · [n] no: `, { fresh: true, onEof: 'n' })).trim().toLowerCase();
         if (a === 'a' || a === 'all' || a === 'semua') { approved.add(cat); return 'always'; }
         if (a === '' || a === 'y' || a === 'yes' || a === 'ya') return true;
         return false;

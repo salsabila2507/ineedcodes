@@ -1304,7 +1304,7 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   fs.rmSync(T2, { recursive: true, force: true });
 }
 
-// ── an approval answer typed ahead of the question still answers it ──
+// ── an approval answer typed ahead of the question must not answer it ──
 {
   let toolTurn = 0;
   const srv = http.createServer((req, res) => {
@@ -1329,8 +1329,8 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   }), { mode: 0o600 });
   const { code, out } = await run([], { cwd: work, input: 'write approved.txt\ny\n/exit\n' });
   srv.close();
-  check('approvals: a y typed before the question appears approves it and says so',
-    code === 0 && fs.existsSync(path.join(work, 'approved.txt')) && /approved once/.test(out) && /running it now/.test(out), out.slice(-260));
+  check('approvals: a y typed before the question does not authorize the edit',
+    code === 0 && !fs.existsSync(path.join(work, 'approved.txt')) && /approval needed/.test(out) && /denied\./.test(out), out.slice(-260));
 }
 
 // ── the setup wizard: typed answers, cancelling, and a typo ──

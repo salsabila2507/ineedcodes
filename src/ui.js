@@ -297,6 +297,9 @@ export const logo = () => LOGO_LINES.map(l => green(bold(l))).join('\n');
 // onLine: receiver for lines typed when no question is pending (REPL dispatch).
 export function makeInput(rl, onLine, onPending = null) {
   let pending = null;
+  let freshPending = false;
+  let dataBatch = 0;
+  rl.input?.prependListener('data', () => { dataBatch++; });
   let closed = false;
   const queue = [];
   const CANCEL = Symbol('sigint');
@@ -309,7 +312,7 @@ export function makeInput(rl, onLine, onPending = null) {
   const releaseHold = () => {
     if (!held) return;
     held = false;
-    onPending?.(false);
+    if (!pending) onPending?.(false);
   };
 
   rl.on('line', line => {
@@ -317,8 +320,8 @@ export function makeInput(rl, onLine, onPending = null) {
     if (pending) {
       const r = pending;
       pending = null;
-      r(l);
       held = true;
+      r(l);
       setImmediate(releaseHold);
       return;
     }
@@ -338,7 +341,10 @@ export function makeInput(rl, onLine, onPending = null) {
     if (pending) { const r = pending; pending = null; r(CANCEL); }
   });
 
-  const ask = (q, { secret = false, onEof = '' } = {}) => new Promise((res, rej) => {
+  const ask = (q, { secret = false, fresh = false, onEof = '' } = {}) => new Promise((res, rej) => {
+    if (pending) return rej(Object.assign(new Error('Another question is pending.'), { aborted: true }));
+    const batchAtPrompt = dataBatch;
+    const partialAtPrompt = fresh && Boolean(rl.terminal ? rl.line : rl._line_buffer);
     process.stdout.write(q + ' ');
     let prevEcho = null;
     if (secret && process.stdin.isTTY) {
@@ -347,28 +353,29 @@ export function makeInput(rl, onLine, onPending = null) {
     }
     let wasPending = false;
     const deliver = v => {
+      freshPending = false;
       if (prevEcho) rl._writeToOutput = prevEcho;
       else if (secret) delete rl._writeToOutput;
       if (secret) process.stdout.write('\n');
       if (wasPending) { wasPending = false; onPending?.(false); }
       if (v === CANCEL) rej(Object.assign(new Error('Cancelled.'), { aborted: true }));
-      else res(v === EOF ? onEof : v);
+      else res(v === EOF || (fresh && (partialAtPrompt || dataBatch === batchAtPrompt || rl.input?.readableEnded)) ? onEof : v);
     };
-    if (queue.length > 0) deliver(queue.shift());
+    if (!fresh && queue.length > 0) deliver(queue.shift());
     else if (closed) deliver(EOF);
-    else { pending = deliver; wasPending = true; onPending?.(true); }
+    else { pending = deliver; freshPending = fresh; wasPending = true; onPending?.(true); }
   });
 
   // push a line as if typed: lands on a pending question, or waits in the queue
   ask.feed = l => {
-    if (pending) { const r = pending; pending = null; r(l); return; }
+    if (pending && !freshPending) { const r = pending; pending = null; r(l); return; }
     queue.push(l);
   };
   // piped input: every line joins one FIFO. A pending question takes the next
   // line; whatever is left is read by the session loop, so a pasted or piped
   // burst of command lines can never overtake a slow command.
   ask.hold = l => {
-    if (pending) {
+    if (pending && !freshPending) {
       const r = pending;
       pending = null;
       r(l);
