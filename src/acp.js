@@ -84,7 +84,13 @@ export function findAgent(id) {
   return AGENTS.find(a => a.id === key || a.short === key || a.name.toLowerCase() === key) ?? null;
 }
 
-const onPath = command => spawnSync(WIN ? 'where' : 'which', [command], { stdio: 'ignore' }).status === 0;
+const onPath = command => {
+  if (!path.isAbsolute(command)) return spawnSync(WIN ? 'where' : 'which', [command], { stdio: 'ignore' }).status === 0;
+  try {
+    fs.accessSync(command, fs.constants.X_OK);
+    return fs.statSync(command).isFile();
+  } catch { return false; }
+};
 
 // Which agents this computer has, each with the command that starts it.
 export function detect(agents = AGENTS, { home = os.homedir(), has = onPath, exists = fs.existsSync } = {}) {

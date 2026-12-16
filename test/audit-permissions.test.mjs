@@ -68,7 +68,7 @@ if (process.argv[2] === 'session') {
       TERM: 'xterm', NO_COLOR: mode === 'tui' ? '0' : '1'
     } });
     const closed = once(child, 'close');
-    t.after(async () => { child.kill(); await closed; fs.rmSync(cwd, { recursive: true, force: true }); });
+    t.after(async () => { child.kill(); await closed; fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 12, retryDelay: 50 }); });
     let output = '', cursor = 0;
     child.stdout.setEncoding('utf8').on('data', s => { output += s; });
     child.stderr.setEncoding('utf8').on('data', s => { output += s; });

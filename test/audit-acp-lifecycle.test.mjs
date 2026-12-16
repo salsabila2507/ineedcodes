@@ -17,7 +17,7 @@ function fixture(t, mode) {
   const { commands, args } = agent;
   agent.commands = [process.execPath]; agent.args = [stub, 'fixture', mode];
   const env = { AUDIT_LOG: log };
-  t.after(() => { closeAcp(); Object.assign(agent, { commands, args }); fs.rmSync(cwd, { recursive: true, force: true }); });
+  t.after(() => { closeAcp(); Object.assign(agent, { commands, args }); fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 12, retryDelay: 50 }); });
   const events = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
   return { cwd, env, events, connect: opts => connect({ command: process.execPath, args: agent.args, cwd, env, ...opts }),
     turn: opts => acpTurn({ model: 'oc:mock', text: 'fixture', cwd, env, fallback: false, ...opts }) };
