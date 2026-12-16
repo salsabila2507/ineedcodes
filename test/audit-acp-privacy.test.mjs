@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 
 const file = rel => fileURLToPath(new URL(rel, import.meta.url));
+const preload = new URL('./fixtures/audit-acp-preload.mjs', import.meta.url).href;
 function fixture(t, model = 'mock') {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ineed-route-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -16,7 +17,7 @@ function fixture(t, model = 'mock') {
   const config = (provider = 'a') => fs.writeFileSync(cfg, JSON.stringify({ providers: profiles, provider, memory: false, mcp: false, tui: false }));
   config(); fs.writeFileSync(log, '');
   const run = async (input, args = [], vars = {}) => {
-    const child = spawn(process.execPath, ['--import', file('./fixtures/audit-acp-preload.mjs'), file('../src/cli.js'), ...args], {
+    const child = spawn(process.execPath, ['--import', preload, file('../src/cli.js'), ...args], {
       cwd: home, timeout: 12000, killSignal: 'SIGKILL',
       env: { PATH: process.env.PATH, ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot, USERPROFILE: home } : {}), HOME: home,
         INEED_CONFIG_DIR: home, NO_COLOR: '1', AUDIT_LOG: log, ...vars }
@@ -97,4 +98,39 @@ test('catalog and noninteractive session never start personOnly', async t => {
 test('failed ACP does not forward the current task to another agent', async t => {
   const f = fixture(t, 'oc:mock'); ok(await f.run('only-for-opencode\n/exit\n', [], { AUDIT_MODE: 'fail' }));
   assert.deepEqual(f.events().filter(e => e.method === 'session/prompt').map(e => e.id), ['opencode']);
+});
+test('API-only one-shot path refuses an ACP selection before HTTP', async t => {
+  const f = fixture(t, 'oc:mock');
+  const child = await f.run('', ['--child', 'fixture task']);
+  assert.equal(child.status, 1); assert.match(child.stderr, /ACP/i); assert.deepEqual(f.events(), []);
+});
+test('API requests disallow implicit redirect of prompt bodies', async t => {
+  const f = fixture(t); ok(await f.run('fixture task\n/exit\n'));
+  assert.equal(chats(f, 'a.invalid')[0].redirect, 'error');
+});
+test('wizard retry asks for the new endpoint key before listing or testing', async t => {
+  const f = fixture(t);
+  const source = `import { wizard } from ${JSON.stringify(new URL('../src/wizard.js', import.meta.url).href)};
+    const answers = ['https://a.invalid/v1','A-TEST','mock','b','https://b.invalid/v1','B-TEST'];
+    await wizard(async () => { if (!answers.length) throw Error('unexpected prompt'); return answers.shift(); }, { save:false, modelSuffix:'' });`;
+  const child = spawn(process.execPath, ['--import', preload, '--input-type=module', '-e', source], { cwd: f.home,
+    env: { HOME: f.home, INEED_CONFIG_DIR: f.home, AUDIT_LOG: path.join(f.home, 'log'), AUDIT_MODE: 'wizard-retry' } });
+  child.stdout.resume(); let err = ''; child.stderr.on('data', c => { err += c; });
+  assert.deepEqual(await once(child, 'close'), [0, null], err);
+  const b = f.events().filter(e => e.id === 'b.invalid'); assert.equal(b.length, 2);
+  assert.ok(b.every(e => e.auth === 'Bearer B-TEST'));
+});
+test('memory recalled from a global adapter is filtered to its originating endpoint', async t => {
+  const f = fixture(t);
+  const icm = path.join(f.home, 'memory.cjs');
+  fs.writeFileSync(icm, `const fs = require('node:fs'); const [op,text] = process.argv.slice(2);
+    if (op === 'remember') fs.appendFileSync('facts', text + '\\n');
+    if (op === 'recall') console.log(fs.readFileSync('facts','utf8'));`);
+  const source = `import {getMemoryProvider} from ${JSON.stringify(new URL('../src/memory.js', import.meta.url).href)};
+    const a=getMemoryProvider({provider:'a',baseUrl:'https://a.invalid/v1'}), b=getMemoryProvider({provider:'b',baseUrl:'https://b.invalid/v1'});
+    await a.store('only-for-alpha'); await b.store('only-for-beta');
+    console.log(await b.recall('find fixture facts'));`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', source], { cwd: f.home, env: { INEED_ICM_PATH: icm } });
+  let out = ''; child.stdout.on('data', c => { out += c; }); assert.deepEqual(await once(child, 'close'), [0, null]);
+  assert.match(out, /only-for-beta/); assert.doesNotMatch(out, /only-for-alpha/);
 });

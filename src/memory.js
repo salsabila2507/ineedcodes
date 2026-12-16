@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process';
 import * as path from 'node:path';
 import { existsSync } from 'node:fs';
+import { routeId } from './routes.js';
 
 function icm(args, timeoutMs = 10_000) {
   return new Promise(resolve => {
@@ -43,11 +44,14 @@ export const ICMAdapter = {
 
   // recall relevant durable memory for an objective. Returns '' when nothing/no icm.
   // Short inputs (chatter like "udah?" or "halo") skip the recall round-trip
-  async recall(query) {
+  async recall(query, label) {
     if (!query?.trim() || query.trim().length < 10) return '';
-    const out = await icm(['recall', query.slice(0, 200), '--limit', '3', '--read-only']);
+    const out = await icm(['recall', `${label} ${query.slice(0, 200)}`, '--limit', '3', '--read-only']);
     if (!out) return '';
-    const lines = out.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('memories['));
+    const lines = out.split('\n').flatMap(line => {
+      const start = line.indexOf('[ineed:');
+      return start >= 0 && line.startsWith(label + ' ', start) ? [line.slice(start + label.length + 1).trim()] : [];
+    });
     const text = lines.join('\n').slice(0, 2_000);
     return /no (memories|results)|\(empty\)/i.test(text) ? '' : text;
   },
@@ -69,5 +73,11 @@ export const ICMAdapter = {
 export function getMemoryProvider(cfg) {
   if (cfg?.memory === false) return null;
   if (process.env.INEED_NO_MEMORY === '1') return null;
-  return ICMAdapter;
+  const label = `[ineed:${routeId(cfg)}]`;
+  return {
+    name: ICMAdapter.name,
+    available: ICMAdapter.available,
+    recall: query => ICMAdapter.recall(query, label),
+    store: content => ICMAdapter.store(label + ' ' + String(content).replace(/\s+/g, ' ').trim())
+  };
 }

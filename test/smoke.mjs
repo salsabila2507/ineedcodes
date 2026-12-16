@@ -758,7 +758,7 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   // Invoke the fixture directly with Node, without a command shell.
   fs.writeFileSync(path.join(fakeBin, 'icm-shim.js'), [
     'const a = process.argv[2] ?? "";',
-    'if (a === "recall") console.log("3 | FAKE-MEMORY-MARKER durable fact from previous session");',
+    'if (a === "recall") console.log("3 | " + process.argv[3].split(" ")[0] + " FAKE-MEMORY-MARKER durable fact from previous session");',
     'else if (a === "remember") console.log("stored");',
     'else console.log("icm");'
   ].join('\n'));

@@ -7,18 +7,12 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { detect, findAgent, connect, handshake, describeUpdate, AUTH_REQUIRED } from './acp.js';
 import { spawnSync } from 'node:child_process';
+import { acpRoute } from './routes.js';
+export { acpRoute } from './routes.js';
 
 const configDir = () => process.env.INEED_CONFIG_DIR || path.join(os.homedir(), '.ineedcodes');
 const cacheFile = () => path.join(configDir(), 'acp-models.json');
 const DAY = 24 * 60 * 60 * 1000;
-
-export function acpRoute(model) {
-  const text = String(model ?? '');
-  const cut = text.indexOf(':');
-  if (cut <= 0) return null;
-  const agent = findAgent(text.slice(0, cut));
-  return agent ? { agent, model: text.slice(cut + 1) } : null;
-}
 
 const readCache = () => {
   try {

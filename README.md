@@ -23,6 +23,8 @@ Works on Linux, macOS, and Windows (PowerShell and cmd). Needs Node.js 20 or new
 
 Optional memory on Windows uses `icm.exe` on `PATH`. For a Node-based ICM install, set `INEED_ICM_PATH` to its absolute JavaScript entry point. Batch launchers are not used.
 
+Ineed labels new memory entries by route and includes only matching entries in provider requests. Untagged older entries stay in ICM but are not automatically recalled into chat.
+
 ## First open
 
 Bring your own key (BYOK). The first run offers a short provider menu; it never silently defaults to a locked gateway.

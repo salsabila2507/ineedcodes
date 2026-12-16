@@ -14,6 +14,7 @@ globalThis.fetch = async (url, opts) => {
   if (!['a.invalid', 'b.invalid'].includes(host)) throw new Error('unexpected fixture address');
   const body = opts.body && JSON.parse(opts.body);
   fs.appendFileSync(process.env.AUDIT_LOG, JSON.stringify({ id: host, pathname, body, auth: opts.headers.authorization, redirect: opts.redirect }) + '\n');
+  if (process.env.AUDIT_MODE === 'wizard-retry' && body && host === 'a.invalid') return Response.json({}, { status: 401 });
   const result = body ? { choices: [{ message: { role: 'assistant', content: 'synthetic response to the fixture' } }] } : { data: [{ id: 'mock' }] };
   return Response.json(result);
 };

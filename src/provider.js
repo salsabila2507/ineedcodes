@@ -1,4 +1,5 @@
 // provider.js: OpenAI-compatible chat + model listing. Timeout and cancellation built in.
+import { acpRoute } from './routes.js';
 
 const HTTP_TIMEOUT = 120_000;
 const BODY_TIMEOUT = 120_000;   // headers can arrive fast while the body stalls
@@ -215,6 +216,7 @@ export class ConfigError extends Error {
 }
 
 export async function chat(cfg, messages, tools, signal, onDelta, onNote, opts = {}) {
+  if (acpRoute(cfg?.model)) throw new ConfigError('ACP models cannot be used through an API endpoint. Use ineed acp in a terminal.');
   // removing the last provider left baseUrl empty, and the request then retried a
   // URL built from nothing for twenty seconds instead of saying what was wrong
   if (!cfg?.baseUrl) throw new ConfigError('No provider is configured. Add one with /provider add.');

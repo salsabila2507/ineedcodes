@@ -8,7 +8,7 @@ import * as readline from 'node:readline';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
-import { createHash } from 'node:crypto';
+import { routeId } from './routes.js';
 import { normalize, saveConfig, addProvider, removeProvider, providerNames } from './config.js';
 import { switchProviderLive, isUnreachable, usesBuiltinGateway, recoveryPrompt } from './switch.js';
 import { runObjective, pushTurn, MAX_STEPS } from './agent.js';
@@ -192,11 +192,6 @@ function prettyModel(model) {
 // Context compaction (master prompt #32): when the saved conversation grows past the
 // cap, summarize the oldest half into a factual checkpoint and drop the raw turns.
 const COMPACT_CHARS = 24_000;
-function routeId(cfg) {
-  const agent = acpRoute(cfg.model);
-  const identity = agent ? ['acp', agent.agent.id, agent.model] : ['api', cfg.provider, cfg.baseUrl];
-  return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
-}
 async function compactHistory(cfg, history, hooks = {}) {
   const size = history.reduce((n, m) => n + (m.content?.length ?? 0) + 24, 0);
   if ((!hooks.force && size < COMPACT_CHARS) || history.length < 6) return history;

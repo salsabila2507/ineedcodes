@@ -290,9 +290,6 @@ export function runTerminalLogin({ command, args = [], cwd, method, env = proces
   });
 }
 
-// Start the agent and open a session, signing in when the agent asks for it.
-// chooseAuth(methods) returns the method to use, or null to give up; it is only
-// asked when session/new fails with auth_required.
 export async function handshake(agent, step, { signal, handshakeMs = 15_000 } = {}) {
   let timer;
   const abort = () => agent.stop(true);
@@ -312,6 +309,7 @@ export async function handshake(agent, step, { signal, handshakeMs = 15_000 } = 
   }
 }
 
+// Start the agent and open a session, signing in when the agent asks for it.
 export async function connect({ command, args = [], cwd, onUpdate, onPermission, chooseAuth = null, terminalAuth = false, aroundLogin = f => f(), env, signal, handshakeMs }) {
   signal?.throwIfAborted();
   const launch = () => startAgent({ command, args, cwd, env, onUpdate, onPermission, terminalAuth });
