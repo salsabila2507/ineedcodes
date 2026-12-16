@@ -65,7 +65,7 @@ function rulesOutsideCode(text) {
     if (!prose.length) return;
     const parts = prose.join('\n').split(/(`+[^`\n]*`+)/);
     if (parts.length > 1) hasCode = true;
-    out.push(parts.map((part, i) => i % 2 ? part : applyRules(part)).join(''));
+    out.push(parts.map((part, i) => i % 2 ? part : part.split('\n').map(cleanProse).join('\n')).join(''));
     prose = [];
   };
   for (const line of text.split('\n')) {
@@ -153,17 +153,22 @@ async function humanizeWithModel(cfg, text, kind, signal, request = chat) {
 // the facts a rewrite must not lose: numbers, urls, emails, paths and
 // names that look like identifiers (CamelCase, snake_case, ALLCAPS, a-b)
 export function factsOf(text) {
-  const found = String(text).match(/https?:\/\/\S+|\S+@\S+\.\S+|[A-Za-z]:\\[^\s]+|\/[\w.-]+\/[\w./-]*|\b\d+(?:[.:]\d+)*\b|\b[A-Za-z]+_[A-Za-z0-9_]+\b|\b[A-Z]{2,}\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[A-Za-z0-9]+-[A-Za-z0-9-]+\b/g) ?? [];
-  return [...new Set(found.map(f => f.replace(/[.,;:)\]'"'"]+$/, '')))];
+  const found = String(text).match(/(?:[a-zA-Z][\w+.-]*:\/\/|www\.)\S+|\S+@\S+\.\S+|[A-Za-z]:\\[^\s]+|[\w.-]*\/[\w./-]+|\d+(?:[.,:]\d+)*|\p{Sc}|\b(?:dollars?|euros?|rupiah|pounds?|yen|free|gratis)\b|\b[A-Za-z]+_[A-Za-z0-9_]+\b|\b[A-Z]{2,}\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[A-Za-z0-9]+-[A-Za-z0-9-]+\b/gu) ?? [];
+  return found.map(f => f.replace(/[.,;:]$/, '')).filter(f => !/^(?:cutting-edge|game-changer|world-class|whisper-quiet)$/i.test(f));
 }
 
 export function keepsFacts(before, after) {
-  const facts = factsOf(before);
-  if (!facts.length) return true;
-  const flat = String(after);
-  const missing = facts.filter(f => !flat.includes(f));
-  // a handful of formatting-only differences are tolerable; losing a chunk is not
-  return missing.length <= Math.max(1, Math.floor(facts.length * 0.1));
+  return JSON.stringify(factsOf(before)) === JSON.stringify(factsOf(after));
+}
+
+function cleanProse(text) {
+  const cleaned = applyRules(text);
+  return keepsFacts(text, cleaned) ? cleaned : text;
+}
+
+function safeRewrite(before, after) {
+  // A matching number doesn't guarantee the same price, unit or subject.
+  return before === after || (!factsOf(before).length && keepsFacts(before, after));
 }
 
 export async function humanizeFile(cfg, absPath, signal, hooks = {}) {
@@ -179,11 +184,15 @@ export async function humanizeFile(cfg, absPath, signal, hooks = {}) {
   const ext = absPath.slice(absPath.lastIndexOf('.')).toLowerCase();
   const isHtml = ext === '.html' || ext === '.htm';
   const kind = isHtml ? 'html' : 'text';
+  // Links (including multiline reference definitions) and embedded HTML need
+  // a Markdown parser. Leave such documents alone rather than guess targets.
+  const hasMarkup = text => /[\[\]<>]/.test(text);
+  if (!isHtml && hasMarkup(src)) return { changed: false, reason: 'document contains links or markup' };
 
   // step 1: deterministic rules
   const spans = isHtml ? copySpans(src) : [];
   if (isHtml && !spans.length) return { changed: false, reason: 'no eligible HTML copy' };
-  const lines = spans.map(s => applyRules(s.text));
+  const lines = spans.map(s => cleanProse(s.text));
   const md = isHtml ? null : rulesOutsideCode(src);
   let next = isHtml ? renderCopy(src, spans, lines) : md.text;
 
@@ -193,20 +202,20 @@ export async function humanizeFile(cfg, absPath, signal, hooks = {}) {
     try {
       if (isHtml) {
         const rewritten = await humanizeWithModel(cfg, lines.join('\n'), kind, signal, hooks.chat);
-        const replacements = rewritten.split(/\r?\n/).map(line => applyRules(line.trim()));
-        if (replacements.length === spans.length && replacements.every(Boolean)) next = renderCopy(src, spans, replacements);
-        else hooks.onNote?.('humanizer model pass skipped: reply looked wrong');
+        const replacements = rewritten.split(/\r?\n/).map(line => cleanProse(line.trim()));
+        if (replacements.length !== spans.length || !replacements.every((line, i) => line && safeRewrite(lines[i], line))) {
+          return { changed: false, reason: 'rewrite changed protected details' };
+        }
+        next = renderCopy(src, spans, replacements);
       } else {
         const rewritten = await humanizeWithModel(cfg, next, kind, signal, hooks.chat);
-        if (rewritten.length < Math.max(20, next.length * 0.4)) {
-          hooks.onNote?.('humanizer model pass skipped: reply looked wrong');
-        } else if (!keepsFacts(next, rewritten)) {
-          // the pass must not lose the things a reader cannot recreate: numbers,
-          // addresses, identifiers. A prettier sentence is not worth a lost port.
-          hooks.onNote?.('humanizer model pass skipped: some details would have been lost');
-        } else {
-          next = rewritten;
+        const original = next.split(/\r?\n/);
+        const proposed = rewritten.split(/\r?\n/);
+        if (rewritten.length < Math.max(20, next.length * 0.4) || hasMarkup(rewritten)
+          || original.length !== proposed.length || !original.every((line, i) => safeRewrite(line, proposed[i]))) {
+          return { changed: false, reason: 'rewrite changed protected details' };
         }
+        next = rewritten;
       }
       // final sanitization: the model pass may reintroduce cliches or em dashes
       if (!isHtml) next = rulesOutsideCode(next).text;
