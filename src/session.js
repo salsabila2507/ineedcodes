@@ -458,7 +458,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     // line out of thirty. Print plainly there and let the prompt redraw itself.
     if (legacyConsole || process.env.INEED_NO_REPAINT === '1') return console.log(lines);
     const typed = rl.line ?? '';
-    if (busy && !typed) return console.log(lines);   // nothing on the input line to protect
+    if (!typed) return console.log(lines);
     try {
       const { rows } = rl.getCursorPos();
       readline.cursorTo(process.stdout, 0);
@@ -469,6 +469,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       process.stdout.write('\r' + ' '.repeat(cols) + '\r');
     }
     console.log(lines);
+    rl.prevRows = 0; // input is being redrawn on a new line, not its old wrapped rows
     try { rl._refreshLine?.(); } catch { plainPrompt(); }
   };
   const say = TUI ? lines => tuiPrint(lines) : lines => plainSay(lines);
@@ -2038,7 +2039,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     const full = currentBranch(process.cwd());
     const branch = full && !['main', 'master'].includes(full) ? full.split('/').pop() : null;
     const tok = usage.input || usage.output ? ` ${usage.output >= 1000 ? (usage.output / 1000).toFixed(1) + 'k' : usage.output} tok` : '';
-    rl.setPrompt(`\n[${mode}/${state.reasoning}] ${bold(green('ineed'))}${branch ? ' ' + gray('(' + branch + ')') : ''}${tok} ${green(legacyConsole ? '>' : '❯')} `);
+    rl.setPrompt(`[${mode}/${state.reasoning}] ${bold(green('ineed'))}${branch ? ' ' + gray('(' + branch + ')') : ''}${tok} ${green(legacyConsole ? '>' : '❯')} `);
     // keep the cursor where the user left it: text typed during the task stays
     // editable at its end instead of new keys landing at the start of it
     rl.prompt(true);
