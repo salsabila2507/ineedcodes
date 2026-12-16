@@ -193,9 +193,14 @@ export function saveConfig(c) {
   }
   fs.mkdirSync(CONFIG_DIR, { recursive: true });
   const clean = normalize(c);
-  const onDisk = { ...c };
+  const onDisk = { ...clean };
   for (const [field, { env, file, provider }] of Object.entries(envOverrides)) {
-    if (PROVIDER_FIELDS.has(field) && onDisk.provider !== provider) continue;
+    const owner = provider || 'default'; // normalize gives an env-only session a default profile
+    if (PROVIDER_FIELDS.has(field) && onDisk.provider !== owner) {
+      const inactive = clean.providers[owner];
+      if (inactive?.[field] === env) inactive[field] = file;
+      continue;
+    }
     if (onDisk[field] === env) onDisk[field] = file;
   }
   // write then rename: a crash mid-save must never leave a truncated file, which

@@ -88,3 +88,10 @@ test('a failed settings save does not claim success or modify live mode', t => {
   assert.match(output, /mode\s+build \(may change/);
   assert.equal(s.read().mode, undefined);
 });
+
+test('env overlays never migrate into the inactive profile on a session switch', t => {
+  const s = sandbox(t);
+  s.session(['/provider b'], { env: { INEED_API_KEY: 'fixture-only', INEED_MODEL: 'one-shot', INEED_BASE_URL: 'https://temp.invalid' } });
+  assert.equal(s.read().provider, 'b');
+  assert.deepEqual(s.read().providers, { a, b });
+});
