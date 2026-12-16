@@ -1534,18 +1534,8 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   const dec = new TextDecoder();
   // A second stream watches a different accepted task: it must not see this one.
   const otherId = (await localApp.json()).id;
-  const narrow = await fetch(base + '/events?task=' + encodeURIComponent(otherId), { headers: { authorization: 'Bearer t0k' } });
-  const narrowReader = narrow.body.getReader();
-  let narrowed = '';
-  const pumped = (async () => {
-    try {
-      for (;;) {
-        const { value, done } = await narrowReader.read();
-        if (done) break;
-        narrowed += dec.decode(value);
-      }
-    } catch {}
-  })();
+  const narrow = await fetch(base + '/events?task=' + encodeURIComponent(otherId), { headers: { authorization: 'Bearer t0k' }, signal: AbortSignal.timeout(8000) });
+  const narrowed = await narrow.text();
   const readUntil = async (marker, ms) => {
     const until = Date.now() + ms;
     while (!streamed.includes(marker) && Date.now() < until) {
@@ -1557,8 +1547,6 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   const streamWait = readUntil('event: done', 60_000);
   await streamWait;
   reader.cancel().catch(() => {});
-  narrowReader.cancel().catch(() => {});
-  await pumped;
   check('serve: a task from the API runs in the folder and streams events back',
     accepted.status === 202 && streamed.includes('event: started') && streamed.includes('event: done') && /"text":"OK"/.test(streamed), streamed.slice(-400));
   // task ids: POST /task names the task it queued, and the events of that task
