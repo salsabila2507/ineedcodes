@@ -56,7 +56,7 @@ async function request(url, opts, signal) {
   signal?.addEventListener('abort', relay, { once: true });
   if (signal?.aborted) relay();
   try {
-    return await fetch(url, { ...opts, signal: ctrl.signal });
+    return await fetch(url, { ...opts, redirect: 'error', signal: ctrl.signal });
   } catch (err) {
     if (signal?.aborted) {
       // signal.reason can be a string (abort('steer')) that undici rethrows as-is

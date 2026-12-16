@@ -25,8 +25,7 @@ npm('pack', '--offline', '--ignore-scripts', '--pack-destination', TMP);
 const tarball = fs.readdirSync(TMP).find(f => f.endsWith('.tgz'));
 check('npm pack produces tarball', Boolean(tarball));
 
-// 2. tarball contents: clean core only, no bundled skills (registry policy:
-//    skills are an opt-in download via `ineed skills-sync`)
+// 2. tarball contents: clean core only, no bundled skills.
 const listing = execFileSync('tar', ['-tzf', path.join(TMP, tarball)], { encoding: 'utf8' });
 // Windows bsdtar writes CRLF lines: split on both, or every path ends with \r
 const files = listing.trim().split(/\r?\n/).map(f => f.replace(/^package\//, '')).filter(f => f && !f.endsWith('/'));
@@ -35,7 +34,7 @@ const expected = ['LICENSE', 'README.md', 'package.json',
 ];
 const missing = expected.filter(f => !files.includes(f));
 check('tarball has all runtime files', missing.length === 0, 'missing: ' + missing.join(', '));
-check('tarball ships no bundled skills (opt-in via skills-sync)', !files.some(f => f.startsWith('skills/') || f.startsWith('optional/')),
+check('tarball ships no bundled skills', !files.some(f => f.startsWith('skills/') || f.startsWith('optional/')),
   'found: ' + files.filter(f => f.startsWith('skills/') || f.startsWith('optional/')).slice(0, 3).join(', '));
 const extra = files.filter(f => !expected.includes(f) && !f.startsWith('skills/') && !f.startsWith('optional/'));
 check('tarball has no junk', extra.length === 0, 'extra: ' + extra.join(', '));
