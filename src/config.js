@@ -130,7 +130,7 @@ const envOverrides = {};
 const PROVIDER_FIELDS = new Set(['baseUrl', 'apiKey', 'model']);
 
 function applyEnv(cfg, field, value) {
-  envOverrides[field] = { env: value, file: cfg[field], provider: cfg.provider };
+  envOverrides[field] = { env: value, file: cfg[field], provider: cfg.provider, fileUrl: envOverrides.baseUrl?.file ?? cfg.baseUrl };
   cfg[field] = value;
 }
 
@@ -178,7 +178,12 @@ export function loadConfig() {
   for (const field of Object.keys(envOverrides)) delete envOverrides[field];
   // env overrides win over the file: switch provider or run headless with no
   // config at all (INEED_BASE_URL / INEED_API_KEY / INEED_MODEL)
-  if (process.env.INEED_BASE_URL) applyEnv(cfg, 'baseUrl', cleanUrl(process.env.INEED_BASE_URL));
+  if (process.env.INEED_BASE_URL) {
+    const url = cleanUrl(process.env.INEED_BASE_URL);
+    const changed = url !== cfg.baseUrl;
+    applyEnv(cfg, 'baseUrl', url);
+    if (changed && !process.env.INEED_API_KEY) applyEnv(cfg, 'apiKey', '');
+  }
   if (process.env.INEED_API_KEY) applyEnv(cfg, 'apiKey', String(process.env.INEED_API_KEY));
   if (process.env.INEED_MODEL) applyEnv(cfg, 'model', String(process.env.INEED_MODEL));
   if (process.env.INEED_MAX_STEPS != null) applyEnv(cfg, 'maxSteps', clampSteps(process.env.INEED_MAX_STEPS));
@@ -193,10 +198,15 @@ export function saveConfig(c) {
   }
   fs.mkdirSync(CONFIG_DIR, { recursive: true });
   const clean = normalize(c);
-  const onDisk = { ...c };
-  for (const [field, { env, file, provider }] of Object.entries(envOverrides)) {
-    if (PROVIDER_FIELDS.has(field) && onDisk.provider !== provider) continue;
-    if (onDisk[field] === env) onDisk[field] = file;
+  const onDisk = { ...clean };
+  for (const [field, { env, file, provider, fileUrl }] of Object.entries(envOverrides)) {
+    const owner = provider || 'default'; // normalize gives an env-only session a default profile
+    if (PROVIDER_FIELDS.has(field) && onDisk.provider !== owner) {
+      const inactive = clean.providers[owner];
+      if (inactive?.[field] === env) inactive[field] = field === 'apiKey' && inactive.baseUrl !== fileUrl ? '' : file;
+      continue;
+    }
+    if (onDisk[field] === env) onDisk[field] = field === 'apiKey' && onDisk.baseUrl !== fileUrl ? '' : file;
   }
   // write then rename: a crash mid-save must never leave a truncated file, which
   // the next start would read as "no config" and then overwrite with an empty one
@@ -258,8 +268,4 @@ export function removeProvider(cfg, name) {
   const provider = cfg.provider === name ? (Object.keys(providers)[0] ?? '') : cfg.provider;
   const p = providers[provider] ?? { baseUrl: '', apiKey: '', model: '', modelAlias: '' };
   return saveConfig(normalize({ ...cfg, providers, provider, baseUrl: p.baseUrl, apiKey: p.apiKey, model: p.model, modelAlias: p.modelAlias }));
-}
-
-export function clearConfig() {
-  try { fs.unlinkSync(CONFIG_FILE); } catch {}
 }

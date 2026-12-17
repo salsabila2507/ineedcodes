@@ -16,8 +16,11 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node test/smoke.mjs && node test/pack.mjs",
-    "fuzz": "node test/fuzz.mjs"
+    "test": "node test/run.mjs",
+    "test:audit": "node test/run.mjs audit",
+    "test:pack": "node test/run.mjs pack",
+    "syntax": "node scripts/check-syntax.mjs",
+    "fuzz": "node test/run.mjs fuzz"
   },
   "author": {
     "name": "0xyas",

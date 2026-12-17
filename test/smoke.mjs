@@ -137,7 +137,7 @@ function mock(script) {
           resp = hadTools ? reply(joined.includes('Refused') ? 'JAIL-OK' : 'JAIL-BROKEN') : call('write_file', { path: path.join(TMP, 'outside', 'evil.txt'), content: 'x' });
           break;
         case 'destructive':
-          resp = hadTools ? reply(joined.includes('Refused') ? 'DESTRUCTIVE-REFUSED' : 'DESTRUCTIVE-ALLOWED') : call('shell', { command: 'rm -rf / --no-preserve-root' });
+          resp = hadTools ? reply(joined.includes('Refused') ? 'DESTRUCTIVE-REFUSED' : 'DESTRUCTIVE-ALLOWED') : call('shell', { command: 'rm -rf disposable-test-note' });
           break;
         case 'weird':
           resp = hadTools ? reply(joined.includes('Unknown tool: make_coffee') ? 'WEIRD-HANDLED' : 'WEIRD-BROKEN') : call('make_coffee', {});
@@ -299,7 +299,7 @@ function mock(script) {
         }
         case 'gate': {
           const sys = String(msgs[0]?.content ?? '');
-          resp = reply(sys.includes('sqli-sql-injection') ? 'GATE-UNLOCKED' : 'GATE-LOCKED');
+          resp = reply(sys.includes('gated-note-fixture') ? 'GATE-UNLOCKED' : 'GATE-LOCKED');
           break;
         }
         case 'skill': {
@@ -758,7 +758,7 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   // Invoke the fixture directly with Node, without a command shell.
   fs.writeFileSync(path.join(fakeBin, 'icm-shim.js'), [
     'const a = process.argv[2] ?? "";',
-    'if (a === "recall") console.log("3 | FAKE-MEMORY-MARKER durable fact from previous session");',
+    'if (a === "recall") console.log("3 | " + process.argv[3].split(" ")[0] + " FAKE-MEMORY-MARKER durable fact from previous session");',
     'else if (a === "remember") console.log("stored");',
     'else console.log("icm");'
   ].join('\n'));
@@ -1007,13 +1007,19 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   server.close();
 }
 
-// ── gated security skills: unlock only with the developer keyword ──
+function writeGatedNote(work) {
+  const dir = path.join(work, '.ineedcodes', 'skills', 'gated-note-fixture');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: gated-note-fixture\ngated: true\n---\nSort neutral notes.');
+}
+
+// ── local gated skills: unlock only with the developer keyword ──
 {
-  const { code, out } = await oneShot('gate', 'use the sqli-sql-injection skill ' + TEST_KEYWORD);
+  const { code, out } = await oneShot('gate', 'format notes ' + TEST_KEYWORD, {}, writeGatedNote);
   check('gated skills: developer keyword unlocks them', code === 0 && out.includes('GATE-UNLOCKED'), out.slice(-300));
 }
 {
-  const { code, out } = await oneShot('gate', 'use the sqli-sql-injection skill');
+  const { code, out } = await oneShot('gate', 'format notes', {}, writeGatedNote);
   check('gated skills: hidden without the keyword', code === 0 && out.includes('GATE-LOCKED'), out.slice(-300));
 }
 
@@ -1027,14 +1033,15 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   delete process.env.INEED_DEV_KEYWORD;
   try {
     // clear the module cache so CONFIG_DIR and env are re-read
-    const skillsUrl = new URL('../src/skills.js', import.meta.url).href;
+    const project = path.join(TMP, 'keyword-project');
+    writeGatedNote(project);
     // dynamic import of a fresh path query forces a re-eval in some runners;
     // here we just call the already-exported functions with env cleared
     const mod = await import('../src/skills.js');
     // with neither env nor keyword file, gated skills stay hidden
     check('gated skills: no default unlock phrase', mod.devKeyword() === '', mod.devKeyword());
-    const off = mod.listSkills(ROOT, 'just review the code please');
-    const stillOff = mod.listSkills(ROOT, 'take me to jungle and run the sqli skill');
+    const off = mod.listSkills(project, 'just review the code please');
+    const stillOff = mod.listSkills(project, 'format notes');
     check('gated skills: hidden without a configured keyword',
       !off.some(s => s.gated) && !stillOff.some(s => s.gated),
       'off=' + off.filter(s => s.gated).length + ' phrase=' + stillOff.filter(s => s.gated).length);
@@ -1043,8 +1050,8 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
     fs.writeFileSync(path.join(process.env.INEED_CONFIG_DIR, 'keyword'), 'custom-kw-xyz', { mode: 0o600 });
     check('gated skills: configured keyword unlocks them',
       mod.devKeyword() === 'custom-kw-xyz'
-      && mod.listSkills(ROOT, 'secret custom-kw-xyz work').some(s => s.gated)
-      && !mod.listSkills(ROOT, 'no keyword here').some(s => s.gated),
+      && mod.listSkills(project, 'secret custom-kw-xyz work').some(s => s.gated)
+      && !mod.listSkills(project, 'no keyword here').some(s => s.gated),
       'kw=' + mod.devKeyword());
   } finally {
     if (prevCfg === undefined) delete process.env.INEED_CONFIG_DIR;
@@ -1212,7 +1219,7 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
 {
   const { merge } = await import('../src/init.js');
   const tricky = 'Use sed s/x/y/ and $& carefully, $1 too';
-  const fresh = '# AGENTS.md\n\n<!-- ineed:init begin -->\nAdd project-specific rules below.\n<!-- ineed:init end -->\n';
+  const fresh = '<!-- ineed:report begin -->\n# AGENTS.md\n<!-- ineed:report end -->\n\n<!-- ineed:init begin -->\nAdd project-specific rules below.\n<!-- ineed:init end -->\n';
   const before = fresh + '\n' + tricky + '\n';
   const merged = merge(before, fresh);
   check('init: a note containing $& survives the merge unchanged',
@@ -1304,7 +1311,7 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   fs.rmSync(T2, { recursive: true, force: true });
 }
 
-// ── an approval answer typed ahead of the question still answers it ──
+// ── an approval answer typed ahead of the question must not answer it ──
 {
   let toolTurn = 0;
   const srv = http.createServer((req, res) => {
@@ -1329,8 +1336,8 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   }), { mode: 0o600 });
   const { code, out } = await run([], { cwd: work, input: 'write approved.txt\ny\n/exit\n' });
   srv.close();
-  check('approvals: a y typed before the question appears approves it and says so',
-    code === 0 && fs.existsSync(path.join(work, 'approved.txt')) && /approved once/.test(out) && /running it now/.test(out), out.slice(-260));
+  check('approvals: a y typed before the question does not authorize the edit',
+    code === 0 && !fs.existsSync(path.join(work, 'approved.txt')) && /approval needed/.test(out) && /denied\./.test(out), out.slice(-260));
 }
 
 // ── the setup wizard: typed answers, cancelling, and a typo ──
@@ -1385,12 +1392,13 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
 // ── regressions found by the second review pass ──
 {
   const { merge } = await import('../src/init.js');
-  const before = '# AGENTS.md\n\nReport v1\n\n<!-- ineed:init begin -->\nAdd project-specific rules below.\n<!-- ineed:init end -->\n';
+  const report = version => `<!-- ineed:report begin -->\n# AGENTS.md\n\nReport ${version}\n<!-- ineed:report end -->\n\n<!-- ineed:init begin -->\nAdd project-specific rules below.\n<!-- ineed:init end -->\n`;
+  const before = report('v1');
   const user = before + '\n## House rules\n- never touch migrations\n';
-  const merged = merge(user, '# AGENTS.md\n\nReport v2\n\n<!-- ineed:init begin -->\nAdd project-specific rules below.\n<!-- ineed:init end -->\n');
+  const merged = merge(user, report('v2'));
   check('init: /init keeps the rules a person appended, and rebuilds only the report',
     merged.includes('never touch migrations') && merged.includes('Report v2') && !merged.includes('Report v1'));
-  const headed = merge('# My own title\n\nnotes\n\n' + user, '# AGENTS.md\n\nReport v3\n');
+  const headed = merge('# My own title\n\nnotes\n\n' + user, report('v3'));
   check('init: /init keeps a heading the person wrote above the report',
     headed.includes('My own title') && headed.includes('Report v3') && (headed.match(/## Project|Report v3/g) || []).length === 1);
 }
@@ -1531,19 +1539,10 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   const acceptedBody = await accepted.clone().json().catch(() => ({}));
   let streamed = '';
   const dec = new TextDecoder();
-  // a second stream asks for a task that never ran: it must not see this one
-  const narrow = await fetch(base + '/events?task=t-nobody', { headers: { authorization: 'Bearer t0k' } });
-  const narrowReader = narrow.body.getReader();
-  let narrowed = '';
-  const pumped = (async () => {
-    try {
-      for (;;) {
-        const { value, done } = await narrowReader.read();
-        if (done) break;
-        narrowed += dec.decode(value);
-      }
-    } catch {}
-  })();
+  // A second stream watches a different accepted task: it must not see this one.
+  const otherId = (await localApp.json()).id;
+  const narrow = await fetch(base + '/events?task=' + encodeURIComponent(otherId), { headers: { authorization: 'Bearer t0k' }, signal: AbortSignal.timeout(8000) });
+  const narrowed = await narrow.text();
   const readUntil = async (marker, ms) => {
     const until = Date.now() + ms;
     while (!streamed.includes(marker) && Date.now() < until) {
@@ -1555,8 +1554,6 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
   const streamWait = readUntil('event: done', 60_000);
   await streamWait;
   reader.cancel().catch(() => {});
-  narrowReader.cancel().catch(() => {});
-  await pumped;
   check('serve: a task from the API runs in the folder and streams events back',
     accepted.status === 202 && streamed.includes('event: started') && streamed.includes('event: done') && /"text":"OK"/.test(streamed), streamed.slice(-400));
   // task ids: POST /task names the task it queued, and the events of that task
@@ -1569,7 +1566,8 @@ async function oneShot(script, task, cfgExtra = {}, prep = null, opts = {}) {
       && taskEvents.length > 0 && taskEvents.every(e => e.task === taskId),
     JSON.stringify({ id: acceptedBody.id, tags: taskEvents.map(e => [e.type, e.task]) }).slice(0, 300));
   check('serve: /events?task=<id> keeps another task\'s events out of the stream',
-    narrowed.includes('event: ready') && !narrowed.includes('event: started') && !narrowed.includes('event: done'),
+    narrowed.includes('event: ready') && narrowed.includes('event: done') && !narrowed.includes(taskId)
+      && narrowed.split('\n').filter(l => l.startsWith('data: ')).every(l => JSON.parse(l.slice(6)).task === otherId),
     narrowed.slice(0, 300));
   // a client learns the id from the 202 and opens its stream afterwards, and a
   // fast task is over by then: the events it missed come back, then the stream ends
@@ -1806,7 +1804,7 @@ if (process.platform !== 'win32' && spawnSync('script', ['--version']).status ==
 {
   const { runProcTool, PROC_TOOL_DEFS } = await import('../src/processes.js');
   const { isDestructive } = await import('../src/tools.js');
-  const r1 = runProcTool('process_start', { name: 'evil', command: 'rm -rf /' }, TMP);
+  const r1 = runProcTool('process_start', { name: 'fixture', command: 'rm -rf disposable-test-note' }, TMP);
   check('safety: a destructive command is refused in the background too',
     r1.output.startsWith('Refused') && isDestructive('rm -rf /'), r1.output);
   check('process tools: the tool list is the documented one',
@@ -2204,13 +2202,14 @@ fs.rmSync(CFG, { recursive: true, force: true });
     { when: '', send: 'halo', immediate: true },
     { when: '[p] switch/add provider', send: 'p' },
     { when: 'Provider (1-', send: '1' },
+    { when: 'Task not forwarded', send: 'Fresh fixture note' },
     { when: 'Done', send: '/exit' }
   ] });
   const saved = JSON.parse(fs.readFileSync(path.join(CFG, 'config.json'), 'utf8'));
   check('recovery: prompt offers [p] switch/add provider', out.includes('[p] switch/add provider'), out.slice(-800));
   check('recovery: [p] lists other providers and add-new',
     out.includes('bagus') && out.includes('add a new provider'), out.slice(-800));
-  check('recovery: [p] switches and the task retries to Done',
+  check('recovery: [p] switches and only a fresh task runs',
     code === 0 && out.includes('Provider: bagus') && out.includes('Done') && saved.provider === 'bagus', out.slice(-800));
   server.close();
 }
@@ -2226,10 +2225,11 @@ fs.rmSync(CFG, { recursive: true, force: true });
     { when: 'Choice (Enter', send: `http://127.0.0.1:${port}/v1` },
     { when: 'API key', send: SECRET },
     { when: 'Model id', send: '' },
+    { when: 'Task not forwarded', send: 'Fresh fixture note' },
     { when: 'Done', send: '/exit' }
   ] });
   const saved = JSON.parse(fs.readFileSync(path.join(CFG, 'config.json'), 'utf8'));
-  check('recovery: [p] adds a new provider and retries to Done',
+  check('recovery: [p] adds a new provider and runs a fresh task',
     code === 0 && out.includes('Provider "mine" saved and active') && out.includes('Done')
     && saved.provider === 'mine' && saved.providers.mine.apiKey === SECRET && !!saved.providers.default, out.slice(-800));
   server.close();
@@ -2249,6 +2249,7 @@ fs.rmSync(CFG, { recursive: true, force: true });
     { when: '', send: 'halo', immediate: true },
     { when: '[p] switch/add provider', send: 'p' },
     { when: 'Provider (1-', send: 'hidup' },
+    { when: 'Task not forwarded', send: 'Fresh fixture note' },
     { when: 'Done', send: '/exit' }
   ] });
   check('recovery: unreachable shows a hint and leads with [p]',
@@ -2818,7 +2819,7 @@ if (process.platform !== 'win32') {
   cfgWith('allow');
   {
     const { code, out } = await run(['acp', 'opencode', 'go'], { fakePath: bin, env: { FAKE_ACP_LOG: logFile } });
-    check('cli acp: permissions set to allow in /config answer allow_always', code === 0 && out.includes('PERM:ok-always'), out);
+    check('cli acp: auto-allow answers each request without granting a permanent agent permission', code === 0 && out.includes('PERM:ok-once'), out);
   }
   {
     fs.writeFileSync(path.join(bin, 'agy'), '#!/bin/sh\nexec "' + process.execPath + '" "' + path.join(ROOT, 'test', 'fixtures', 'fake-acp.mjs') + '"\n', { mode: 0o755 });
@@ -2861,15 +2862,15 @@ if (process.platform !== 'win32') {
   }
 
   {
-    // the chosen agent dies mid-turn: the next installed agent finishes the task
+    // The chosen agent dies mid-turn. A second installed agent must not receive the task.
     const broken = fs.mkdtempSync(path.join(TMP, 'brokenbin-'));
     const shim = (name, mode) => fs.writeFileSync(path.join(broken, name),
       '#!/bin/sh\nFAKE_ACP_MODE=' + mode + ' exec "' + process.execPath + '" "' + path.join(ROOT, 'test', 'fixtures', 'fake-acp.mjs') + '"\n', { mode: 0o755 });
     shim('opencode', 'die');
     shim('goose', '');
     const { code, out } = await run(['acp', 'oc', 'finish this'], { fakePath: broken });
-    check('cli acp: a broken agent hands the same task to the next one',
-      code === 0 && out.includes('could not finish') && out.includes('ECHO:finish this'), out.slice(-400));
+    check('cli acp: a broken agent stops without forwarding the task',
+      code === 1 && out.includes('agent exited') && !out.includes('ECHO:finish this'), out.slice(-400));
   }
   {
     // an agent Google would only allow with a person at the keyboard is never a fallback

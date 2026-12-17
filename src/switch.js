@@ -29,7 +29,7 @@ export function suggestModel(models, current) {
 export async function switchProviderLive(cfg, name, { signal, save = true } = {}) {
   const prof = cfg?.providers?.[name];
   if (!prof) return { ok: false, error: `No provider named ${name}.` };
-  const base = normalize({ ...cfg, provider: name, baseUrl: prof.baseUrl, apiKey: prof.apiKey, model: prof.model });
+  const base = normalize({ ...cfg, provider: name, ...prof });
   let models = [];
   let fetchError = '';
   try {

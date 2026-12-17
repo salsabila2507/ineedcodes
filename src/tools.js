@@ -125,6 +125,17 @@ function isGitInternal(abs) {
   return /(^|\/)\.git(\/|$)/i.test(fwdSlashes(abs));
 }
 
+const READ_CHARS = 60_000;
+
+function pageEnd(text, start, room) {
+  const end = Math.min(text.length, start + room);
+  return end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]) ? end - 1 : end;
+}
+
+function resumeRead(offset) {
+  return `Continue with read_file on the same path, offsetChars=${offset}.`;
+}
+
 export const TOOLS = [
   {
     name: 'list_files',
@@ -135,7 +146,7 @@ export const TOOLS = [
   {
     name: 'read_file',
     description: 'Read a text file (UTF-8).',
-    parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+    parameters: { type: 'object', properties: { path: { type: 'string' }, offsetChars: { type: 'integer', minimum: 0, description: 'resume at this UTF-16 offset from a previous read' } }, required: ['path'] },
     allowedInPlan: true
   },
   {
@@ -242,13 +253,15 @@ export function runTool(name, input, cwd) {
       return { output: out.length ? out.join('\n') : '(empty)' };
     }
     if (name === 'read_file') {
-      if (isSecret(abs)) return { output: 'Refused: that looks like a secret file, and secrets never enter the model context.' };
+      if (isSecret(abs)) return { output: 'Refused: the file tool does not read credential paths.' };
       const st = fs.statSync(abs);
       if (st.isDirectory()) return { output: 'Error: that is a directory, use list_files.' };
       const text = fs.readFileSync(abs, 'utf8');
-      if (text.length <= 60_000) return { output: text };
-      // the model has to know the tail is missing, or it rewrites the file without it
-      return { output: text.slice(0, 60_000) + `\n\n[truncated: showing 60000 of ${text.length} characters. Use read_file_range for the rest.]` };
+      const start = input.offsetChars ?? 0;
+      if (!Number.isSafeInteger(start) || start < 0 || start > text.length) return { output: 'Error: invalid character offset.' };
+      const end = pageEnd(text, start, READ_CHARS);
+      const marker = end < text.length ? `\n\n[truncated: showing ${end - start} of ${text.length} characters. ${resumeRead(end)}]` : '';
+      return { output: text.slice(start, end) + marker };
     }
     if (name === 'search_text') {
       const pattern = String(input.pattern ?? '');
@@ -295,7 +308,7 @@ export function runTool(name, input, cwd) {
       return { output: out.length ? out.join('\n') : '(no matches)' };
     }
     if (name === 'write_file') {
-      if (isSecret(abs)) return { output: 'Refused: that path looks like a secret file, and secrets never enter or leave the model context.' };
+      if (isSecret(abs)) return { output: 'Refused: the file tool does not write credential paths.' };
       if (typeof input.content !== 'string') {
         return { output: 'Error: write_file needs a "content" string. Nothing was written.' };
       }
@@ -330,7 +343,7 @@ export function runTool(name, input, cwd) {
       return { output: `Deleted ${path.relative(cwd, abs)}.` };
     }
     if (name === 'read_file_range') {
-      if (isSecret(abs)) return { output: 'Refused: that looks like a secret file, and secrets never enter the model context.' };
+      if (isSecret(abs)) return { output: 'Refused: the file tool does not read credential paths.' };
       const all = fs.readFileSync(abs, 'utf8').split('\n');
       const rawOffset = Number(input.offset ?? 1);
       const rawLimit = Number(input.limit ?? 200);
@@ -340,8 +353,21 @@ export function runTool(name, input, cwd) {
       const offset = Math.max(1, Math.floor(rawOffset));
       const limit = Math.max(1, Math.min(2_000, Math.floor(rawLimit)));
       const slice = all.slice(offset - 1, offset - 1 + limit);
-      const numbered = slice.map((l, i) => `${offset + i}: ${l}`).join('\n');
-      return { output: `${abs} lines ${offset}-${offset + slice.length - 1} of ${all.length}\n${numbered.slice(0, 60_000)}` };
+      let numbered = '', marker = '', shown = 0;
+      for (const [i, line] of slice.entries()) {
+        const prefix = `${i ? '\n' : ''}${offset + i}: `;
+        const room = Math.max(0, READ_CHARS - numbered.length - prefix.length);
+        const end = pageEnd(line, 0, room);
+        numbered += prefix + line.slice(0, end);
+        shown++;
+        if (end < line.length) {
+          let cursor = end;
+          for (let j = 0; j < offset - 1 + i; j++) cursor += all[j].length + 1;
+          marker = `\n[truncated: ${resumeRead(cursor)}]`;
+          break;
+        }
+      }
+      return { output: `${abs} lines ${offset}-${offset + shown - 1} of ${all.length}\n${numbered}${marker}` };
     }
     if (name === 'copy_file') {
       const dest = path.resolve(cwd, String(input.to ?? ''));

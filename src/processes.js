@@ -121,8 +121,23 @@ export function runProcTool(name, input, cwd = process.cwd()) {
     const words = command.trim().split(/\s+/).filter(w => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
     const first = words[0] ?? '';
     if (first && !/[$`|&;<>()*?[\]{}]/.test(first)) {
-      const probe = spawnSync(process.platform === 'win32' ? 'where' : 'which', [first], { encoding: 'utf8' });
-      if (probe.status !== 0) return { output: `Error: "${first}" is not installed here (command not found).` };
+      const windows = process.platform === 'win32';
+      const explicit = first.includes('/') || (windows && first.includes('\\'));
+      let found;
+      if (explicit) {
+        const file = path.resolve(cwd, first);
+        const extensions = windows && !path.extname(file) ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';') : [''];
+        found = extensions.some(ext => {
+          try { fs.accessSync(file + ext, fs.constants.X_OK); return fs.statSync(file + ext).isFile(); }
+          catch { return false; }
+        });
+      } else if (windows && /^(?:echo|cd|chdir|dir|type|set|ver)$/i.test(first)) {
+        found = true;
+      } else {
+        const which = windows ? path.join(process.env.SystemRoot, 'System32', 'where.exe') : 'which';
+        found = spawnSync(which, [first], { cwd, stdio: 'ignore' }).status === 0;
+      }
+      if (!found) return { output: `Error: "${first}" is not installed here (command not found).` };
     }
     if (registry.has(n) && !finished(registry.get(n))) {
       return { output: `Error: "${n}" is already running (pid ${registry.get(n).child.pid}). Stop it first.` };

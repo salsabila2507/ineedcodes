@@ -1,4 +1,5 @@
 // provider.js: OpenAI-compatible chat + model listing. Timeout and cancellation built in.
+import { acpRoute } from './routes.js';
 
 const HTTP_TIMEOUT = 120_000;
 const BODY_TIMEOUT = 120_000;   // headers can arrive fast while the body stalls
@@ -56,7 +57,7 @@ async function request(url, opts, signal) {
   signal?.addEventListener('abort', relay, { once: true });
   if (signal?.aborted) relay();
   try {
-    return await fetch(url, { ...opts, signal: ctrl.signal });
+    return await fetch(url, { ...opts, redirect: 'error', signal: ctrl.signal });
   } catch (err) {
     if (signal?.aborted) {
       // signal.reason can be a string (abort('steer')) that undici rethrows as-is
@@ -215,6 +216,7 @@ export class ConfigError extends Error {
 }
 
 export async function chat(cfg, messages, tools, signal, onDelta, onNote, opts = {}) {
+  if (acpRoute(cfg?.model)) throw new ConfigError('ACP models cannot be used through an API endpoint. Use ineed acp in a terminal.');
   // removing the last provider left baseUrl empty, and the request then retried a
   // URL built from nothing for twenty seconds instead of saying what was wrong
   if (!cfg?.baseUrl) throw new ConfigError('No provider is configured. Add one with /provider add.');
@@ -231,14 +233,20 @@ export async function chat(cfg, messages, tools, signal, onDelta, onNote, opts =
   const headers = { 'content-type': 'application/json' };
   if (cfg.apiKey) headers.authorization = `Bearer ${cfg.apiKey}`;
 
+  const send = () => {
+    opts.beforeRequest?.();
+    return request(`${cfg.baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body) }, signal);
+  };
+
   // transient failures (network errors, 429, 5xx) get retries with backoff; other HTTP answers do not
   const ATTEMPTS = Math.max(1, Math.min(4, Number(opts.attempts) || 4));
   let res;
   for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
     let threw = null;
     try {
-      res = await request(`${cfg.baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body) }, signal);
+      res = await send();
     } catch (err) {
+      if (err.noRetry) throw err;
       threw = err;
     }
     const retryable = threw || [429, 500, 502, 503, 504].includes(res?.status);
@@ -264,7 +272,7 @@ export async function chat(cfg, messages, tools, signal, onDelta, onNote, opts =
     // is only a nicety, so ask once more without it
     if (body.max_tokens && (res.status === 400 || res.status === 422) && /max_tokens/i.test(text)) {
       delete body.max_tokens;
-      const retry = await request(`${cfg.baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body) }, signal);
+      const retry = await send();
       if (!retry.ok) {
         const t = (await readBody(retry, signal)).slice(0, 200);
         throw new Error(`HTTP ${retry.status}: ${t}${httpHint(retry.status, t)}${modelHint(retry.status, t)}`);
@@ -275,7 +283,7 @@ export async function chat(cfg, messages, tools, signal, onDelta, onNote, opts =
     if (body.temperature !== undefined && (res.status === 400 || res.status === 422)
       && /temperature|unsupported parameter|unknown parameter|not supported/i.test(text)) {
       delete body.temperature;
-      const retry = await request(`${cfg.baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body) }, signal);
+      const retry = await send();
       if (!retry.ok) {
         const t = (await readBody(retry, signal)).slice(0, 200);
         throw new Error(`HTTP ${retry.status}: ${t}${httpHint(retry.status, t)}${modelHint(retry.status, t)}`);
@@ -287,7 +295,7 @@ export async function chat(cfg, messages, tools, signal, onDelta, onNote, opts =
     if (body.reasoning_effort && (res.status === 400 || res.status === 422)) {
       delete body.reasoning_effort;
       delete body.stream;
-      const retry = await request(`${cfg.baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body) }, signal);
+      const retry = await send();
       if (!retry.ok) {
         const t = (await readBody(retry, signal)).slice(0, 200);
         throw new Error(`HTTP ${retry.status}: ${t}${httpHint(retry.status, t)}${modelHint(retry.status, t)}`);
@@ -297,7 +305,7 @@ export async function chat(cfg, messages, tools, signal, onDelta, onNote, opts =
     // provider does not stream: fall back to a plain call instead of failing
     if (body.stream && (res.status === 400 || res.status === 404 || res.status === 422)) {
       delete body.stream;
-      res = await request(`${cfg.baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body) }, signal);
+      res = await send();
       if (!res.ok) {
         const t = (await readBody(res, signal)).slice(0, 200);
         throw new Error(`HTTP ${res.status}: ${t}${httpHint(res.status, t)}${modelHint(res.status, t)}`);

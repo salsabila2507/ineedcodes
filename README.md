@@ -23,6 +23,8 @@ Works on Linux, macOS, and Windows (PowerShell and cmd). Needs Node.js 20 or new
 
 Optional memory on Windows uses `icm.exe` on `PATH`. For a Node-based ICM install, set `INEED_ICM_PATH` to its absolute JavaScript entry point. Batch launchers are not used.
 
+Ineed labels new memory entries by route and includes only matching entries in provider requests. Untagged older entries stay in ICM but are not automatically recalled into chat.
+
 ## First open
 
 Bring your own key (BYOK). The first run offers a short provider menu; it never silently defaults to a locked gateway.
@@ -87,13 +89,11 @@ both offer appears once.
 }
 ```
 
-Off by default: without it the model list is exactly what the provider sends.
-If you already have a multi-upstream gateway saved in your config (including a
-pasted `https://api.ineed.codes/v1` URL), `modelAlias` is applied automatically
-for that base URL so its models show under one namespace. First-run setup does
-not default to that gateway; bring your own provider and key.
-
-Environment variables override the config file entirely (no config needed): `INEED_BASE_URL`, `INEED_API_KEY`, `INEED_MODEL`, `INEED_MAX_STEPS`, `INEED_TOKEN_BUDGET`.
+Off by default: without an alias the list is exactly what the provider sends.
+The setup wizard supplies an alias for the recognized built-in gateway URL;
+it does not infer aliases for other URLs. First-run setup does not default to
+that gateway; bring your own provider and key. See [Settings](#settings) for
+process-only overrides.
 
 ## Use
 
@@ -136,13 +136,13 @@ ineed acp antigravity                      # a chat that stays in one session
 
 When the agent asks before changing a file or running a command, ineed asks you: `y` for once, `a` for always, anything else is no. With both permissions set to "always allowed" in `/config` it answers yes on its own. When nobody can answer (piped input), it says no. If the agent says you are not signed in, ineed lists its sign-in options and runs the one you pick.
 
-**Models from these agents in a normal session.** Your `ineed` session's `/model` list also shows what each signed-in agent offers, as ids like `agy:gemini-4-hydrogen` or `oc:free`. Pick one and that turn runs inside the agent, with its own tools and sign-in; pick a provider model again and ineed is back to its own agent loop. History, approvals, and the status bar work the same either way.
+**Models from agents in a normal session.** `/model` can list models like `oc:free`. Picking one runs the turn inside that agent. Changing API profile, base URL, or ACP route starts a fresh conversation; the old transcript stays on disk. `/resume` only sends saved context back to its recorded route. Older transcripts without a route stay local. If an agent fails, ineed does not forward your task to another one.
 
-**Antigravity: only while you drive.** Google allows `agy acp` only in a chat a person drives directly. Accounts used through automation have been suspended. So ineed never uses it from `ineed serve`, `ineed telegram` or a script, and you should not either.
+**Antigravity: only while you drive.** Use `ineed acp agy` directly in a terminal. The normal session neither probes its model catalog nor opens it from a saved model. Google allows `agy acp` only in a chat a person drives directly. Accounts used through automation have been suspended. Do not use it from scripts.
 
 ## From Telegram or an app
 
-The same agent, reachable when the terminal is closed. Both doors feed one task queue, so two tasks never edit the same folder at once.
+Each running command has its own in-memory queue and runs one task at a time. Two processes do **not** share a queue or lock a folder. Use separate working folders if you run `serve` and `telegram` at the same time.
 
 ```bash
 ineed telegram --token <bot-token>     # chat with it from Telegram
@@ -151,9 +151,22 @@ ineed serve --token <secret>          # a local HTTP API for an app
 
 **Telegram.** Create a bot with @BotFather, then send it a message. Every chat is refused until you allow it: the bot replies with the chat id it saw, and you add it with `--chats 1234567` (or `telegramChats` in the config). `/status` shows what it is doing; anything else is a task.
 
-**HTTP.** `POST /task` with `{"text": "..."}` accepts work and answers `202` at once with the id of the task it queued, `GET /events` streams what happens (server-sent events: `started`, `tool`, `note`, `done`, `error`, each carrying `task`), `GET /events?task=<id>` keeps only that task's events, replays the ones it already produced, and closes once it is over, and `GET /health` returns whether it is busy and for how many. It listens on `127.0.0.1` only, and `--token` requires `Authorization: Bearer <token>` on every call, `/health` included.
+**HTTP.** `ineed serve` listens on `127.0.0.1` (default port `7777`). With `--token`, send `Authorization: Bearer <token>` on every call, including `/health`. Without a token, use a local client without a browser Origin and send POST bodies as `application/json`.
 
-Both run in the folder you start them in, with the saved provider, model and permissions. There is nobody to approve a command in a chat, so `permEdit` and `permShell` decide: `ask` behaves like "nobody to ask" and lets the task run. Keep remote control to chats and networks you trust.
+| Request | Response |
+|---|---|
+| `POST /task` with `{"text":"say hello"}` | `202 {"ok":true,"id":"<id>","accepted":"say hello"}`. `text` must be a nonblank string; the entire UTF-8 JSON body may be at most 100,000 bytes. `accepted` previews the first 120 Unicode code points after trimming. The ID is opaque; acceptance is not completion. |
+| `GET /health` | `200 {"ok":true,"version":1,"busy":false,"queued":0}`. `queued` excludes the running task. |
+| `GET /events?task=<id>` | `200 text/event-stream` for an accepted task, even while queued. Replays retained events, sends live events, then closes immediately after `done` or `error`. Unknown or evicted ID: `404` JSON, not a stream. |
+| `GET /events` | `200 text/event-stream` for **new** events across all tasks in this host. Stays open across task completions. |
+
+The first SSE frame is `ready`; its JSON `data` has `busy`, `queued`, `cwd`, `model` and `task` (ID or `null` for the global feed). Task frames have `type` and `task`. `started`, `text`, and `note` carry `text`; `tool` carries `name`. `done` carries `text`, `changed` (paths), and `aborted`; `error` carries `text`, `changed`, and `partial:true`. A task cancelled in the queue sends `done` with `aborted:true` without `started`. SSE comments (`: ping`) are keepalives, not task events.
+
+Replay is not an archive: all pending tasks and the last 32 completed tasks are addressable. Each keeps a rolling tail of about 256 KiB of JSON events, always retaining the latest event even if larger. Restart clears history; old IDs do not refer to new tasks.
+
+Errors use `{"ok":false,"error":"..."}`: `400` invalid JSON or `text`, `401` unauthorized call, `404` unknown route or task, `413` oversized body, `421` wrong Host, `503` host shutting down (no new ID).
+
+Both use the saved provider, model and permissions. There is no approval prompt on a remote host: an edit, shell command or tool that requires approval is **denied** under `ask`. Set `allow` only for operations you intend to permit unattended. Keep remote control to chats and networks you trust.
 
 ## Session shortcuts
 
@@ -184,9 +197,9 @@ without the slash: `help`, `status`, `provider`, `model`, `perm auto`, `cls` (cl
 
 ## Safety, in plain words
 
-- The agent works **inside the folder you started it in**. Files outside it are refused.
-- `.env`, `.ssh/`, and `.git/` are never read or written, so keys cannot leak into the model.
-- Destructive commands (`rm -rf`, `git reset --hard`, `git clean`, force push, `curl ... | sh`) are blocked. You run those yourself.
+- Built-in file tools are limited to the project folder. They refuse paths such as `.env`, SSH keys and `.git/` internals. They do not detect every secret in ordinary source files, logs or pasted text.
+- **The shell is not a sandbox.** Shell commands, background processes and external tools run with your OS account's access. A working directory is just a starting directory; programs can access other files, the network and inherited environment variables. Tool output can be sent to your model provider. Some destructive command patterns are refused; this is not OS-level isolation.
+- For untrusted projects or unattended jobs, use a disposable container or VM with just the project mounted, a minimal environment and restricted network access. Do not mount your home directory or forward unrelated credentials.
 - Edits and shell commands ask first: `[y] once (Enter)`, `[a] this session`, `[s] always (save)`, `[n] no`. Pressing Enter approves once by default.
 - One-shot runs (`ineed "task"`) without a terminal run unattended, and they say so before starting.
 
@@ -216,20 +229,44 @@ requested, or a JSON body with stream trailers attached.
 
 ## Settings
 
-Everything lives in `~/.ineedcodes/config.json`. The guided menus (`/config`, `/status`,
-`/provider`, `/model`) cover all of it; the table is for when you want to set something once.
+`/config` (also `pengaturan`) saves the 11 common choices: three permissions,
+work mode, answer length, memory, natural wording, thinking effort, theme, model,
+and model-list filter. `/status` reports the current session; it is not an editor.
+For a direct change, use `/config <setting> <value>`:
+
+| setting | value |
+|---|---|
+| `model`, `mode`, `reasoning` | model ID, `build`/`plan`, `low`/`high`, respectively |
+| `depth`, `theme` | `short`/`normal`/`deep`; theme name from `/theme` |
+| `memory`, `humanizer` | `on`/`off` |
+| `edit`, `shell`, `net` | `ask`/`allow` |
+| `models` (or `modelsuffix`) | comma-separated endings for the **picker**, not worker models; `off` clears |
+| `baseurl` (or `url`) | active provider's HTTP(S) endpoint |
+| `searchurl` | search template containing `{query}`; `off` clears |
+
+`/config model`, `/config models`, and `/config searchurl` without a value
+show the current value without writing. `/model` opens the picker; `/model <id>`
+sets an ID directly. `/plan` and `/build` save the mode. For credentials use
+`/provider add`; the menu only reports whether a key is set, never the value.
+
+Settings without a menu or setter (for example `maxSteps`, `maxWorkers`,
+`parallelReads`, `models`, and `stream`) go in `~/.ineedcodes/config.json`
+(`INEED_CONFIG_DIR` changes the directory). Edit with the session closed and
+restart. `providers` holds named profiles; `baseUrl`, `apiKey`, `model` and
+`modelAlias` at the top level mirror the active profile and override its entries
+on load. If editing an active profile by hand, keep the mirror in sync.
 
 | key | default | what it does |
 |---|---|---|
 | `provider` | `default` | which saved provider is active |
 | `model` | from setup | model id sent to the provider |
 | `maxSteps` | `100` | how many model rounds one task may take (5-200) |
-| `tokenBudget` | `0` (off) | stop a task after this many tokens, so a runaway loop cannot spend your quota silently |
+| `tokenBudget` | `0` (off) | stop new requests once provider-reported tokens reach this task total (lead, workers and wording passes); not a hard cost cap: in-flight replies can overshoot and providers may omit usage |
 | `maxWorkers` | `4` | read-only sub-agents that may run at the same time (max 8) |
 | `parallelReads` | `6` | read-only tool calls that may run at the same time (max 8) |
 | `permEdit` | `ask` | `ask` before editing files, `allow` to stop asking |
-| `permShell` | `ask` | `ask` before running commands, `allow` to stop asking |
-| `permNet` | `allow` | `ask` before fetching web pages or using MCP tools |
+| `permShell` | `ask` | approval for shell commands, mutating background-process tools and MCP calls |
+| `permNet` | `allow` | approval for `fetch_url` and `web_search` when a prompt is available; not MCP or a network sandbox |
 | `humanize` | `true` | run the copy pass on written html/md, leaving code blocks alone (adds a model call per file) |
 | `memory` | `true` | remember durable facts between sessions |
 | `mcp` | `true` | load configured MCP servers and their tools |
@@ -238,11 +275,23 @@ Everything lives in `~/.ineedcodes/config.json`. The guided menus (`/config`, `/
 | `mode` | `build` | `plan` is read-only |
 | `models` | `{}` | per-role model ids for sub-agents, e.g. `{"research": "gpt-4o-mini"}` |
 | `searchUrl` | none | search endpoint template with `{query}` for `web_search` |
-| `tui` | auto | force the full-screen interface on or off |
+| `netLocal` | `false` | allow `fetch_url` and searches to access local/private addresses |
+| `stream` | `false` | request streaming chat responses |
+| `mouse` | `true` | capture the mouse in the full-screen UI; `/mouse` toggles |
+| `modelSuffix` | empty | comma-separated model-list endings; does not change the active model |
+| `lastGood` | empty | managed by the session: last model that completed a task, offered for recovery |
+| `servePort`, `serveToken` | `7777`, empty | local HTTP listening port and optional token |
+| `telegramToken`, `telegramChats` | empty | bot token and comma-separated allowed chat IDs; empty list allows no chats |
+| `tui` | auto | prefer full screen (`true`) or turn it off (`false`); full screen requires both input and output to be terminals, and `NO_COLOR=1` disables it |
 | `theme` | `dark` | `light`, `mono`, `nord`, `dracula`, `synthwave` |
 
-Environment variables win over the file: `INEED_BASE_URL`, `INEED_API_KEY`, `INEED_MODEL`,
-`INEED_MAX_STEPS`, `INEED_TOKEN_BUDGET`. Useful for CI or a one-off run with no config at all.
+`INEED_BASE_URL`, `INEED_API_KEY`, `INEED_MODEL`, `INEED_MAX_STEPS` and
+`INEED_TOKEN_BUDGET` override only their matching fields for this process.
+Base URL and model are sufficient without a file for a provider that needs no key.
+The service tokens have different precedence: `--token`, then the saved service
+token, then `INEED_SERVE_TOKEN` or `INEED_TELEGRAM_TOKEN`.
+
+`NO_COLOR=1` suppresses colors, not interactive cursor movement. For a plain session log, pipe input and redirect output, e.g. `printf '/help\n/exit\n' | ineed > session.log` (POSIX shell).
 
 ## How it works
 
@@ -304,10 +353,11 @@ Instructions for the agent go here.
 
 Project skills override global ones with the same name. List them with `/skills`.
 
+Global skills without an explicit visibility marker are treated as gated. For a personal global skill you wrote and reviewed, use `gated: false` in its frontmatter to keep it visible. Project skills do not need this marker. A checkout does not automatically load the optional directory.
+
 #### Optional security pack
 
-An optional gated security / pentest skill pack lives in this repository under
-[`optional/skills-security/`](optional/skills-security/). It is **not** shipped
+An optional gated security / pentest skill pack lives in the source repository. It is **not** shipped
 in the npm package, **not** auto-installed, and **not** visible to the agent by
 default.
 
@@ -317,7 +367,7 @@ ineed unlock          # set your own keyword that reveals gated skills
 ```
 
 Mention that keyword in a task (or in `/skills`) to reveal them. Use only on
-systems you are authorized to test. See [`optional/skills-security/README.md`](optional/skills-security/README.md).
+systems you are authorized to test. Sync refuses empty sources, missing visibility metadata, and existing skill directories before copying. It does not update or delete existing skills. New files are staged privately and published without replacing existing files. If publication fails, rollback removes newly published, unchanged files. This is not a crash-atomic folder update. When supplied, a version-1 `manifest.json` must list every skill file with its SHA-256 digest; this checks completeness, not publisher authenticity. Legacy sources without a manifest lack this check. The developer generator stages gated output outside HOME for inspection only; its inspection-only manifest is rejected by sync.
 
 ### Project instructions
 
@@ -337,11 +387,7 @@ Restart ineed, and every tool from that server is callable. Check what is loaded
 
 ### Safety
 
-- Secrets (.env, ssh keys, pem files) never enter the model context.
-- Destructive shell commands are refused.
-- Everything is jailed to your working directory.
-- Edits and shell commands ask for your approval first (`/perm auto` relaxes this).
-- Plan mode lets you preview intent before any change.
+File-tool restrictions are not a jail for shell commands, processes or external agents. Review the [permission and isolation limits](#safety-in-plain-words) before enabling unattended work.
 
 ## Works with any provider
 

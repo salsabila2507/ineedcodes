@@ -84,7 +84,13 @@ export function findAgent(id) {
   return AGENTS.find(a => a.id === key || a.short === key || a.name.toLowerCase() === key) ?? null;
 }
 
-const onPath = command => spawnSync(WIN ? 'where' : 'which', [command], { stdio: 'ignore' }).status === 0;
+const onPath = command => {
+  if (!path.isAbsolute(command)) return spawnSync(WIN ? 'where' : 'which', [command], { stdio: 'ignore' }).status === 0;
+  try {
+    fs.accessSync(command, fs.constants.X_OK);
+    return fs.statSync(command).isFile();
+  } catch { return false; }
+};
 
 // Which agents this computer has, each with the command that starts it.
 export function detect(agents = AGENTS, { home = os.homedir(), has = onPath, exists = fs.existsSync } = {}) {
@@ -139,9 +145,7 @@ export function startAgent({ command, args = [], cwd, env = process.env, onUpdat
       const turn = permissionChain.then(async () => {
         if (cancelled) return;
         try {
-          pick = onPermission
-            ? await onPermission(params)
-            : (options.find(o => o.kind === 'allow_always') ?? options.find(o => o.kind === 'allow_once'))?.optionId;
+          pick = await onPermission?.(params) ?? null;
         } catch { pick = null; }
       });
       permissionChain = turn;
@@ -185,11 +189,11 @@ export function startAgent({ command, args = [], cwd, env = process.env, onUpdat
 
   const api = {
     child,
-    stop: () => {
+    stop: (force = false) => {
       try {
         // through a shell on Windows the agent is a grandchild, so end the whole tree
         if (WIN && child.pid && child.exitCode === null) spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-        else child.kill('SIGTERM');
+        else child.kill(force ? 'SIGKILL' : 'SIGTERM');
       } catch {}
     },
     get sessionId() { return sessionId; },
@@ -292,17 +296,36 @@ export function runTerminalLogin({ command, args = [], cwd, method, env = proces
   });
 }
 
+export async function handshake(agent, step, { signal, handshakeMs = 15_000 } = {}) {
+  let timer;
+  const abort = () => agent.stop(true);
+  signal?.addEventListener('abort', abort, { once: true });
+  let timedOut = false;
+  try {
+    if (signal?.aborted) { abort(); signal.throwIfAborted(); }
+    timer = setTimeout(() => { timedOut = true; abort(); }, handshakeMs);
+    return await step();
+  } catch (err) {
+    if (signal?.aborted) throw Object.assign(new Error('stopped by user'), { code: 'cancelled' });
+    if (timedOut) throw new Error('ACP handshake timed out');
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
 // Start the agent and open a session, signing in when the agent asks for it.
-// chooseAuth(methods) returns the method to use, or null to give up; it is only
-// asked when session/new fails with auth_required.
-export async function connect({ command, args = [], cwd, onUpdate, onPermission, chooseAuth = null, terminalAuth = false, aroundLogin = f => f(), env }) {
+export async function connect({ command, args = [], cwd, onUpdate, onPermission, chooseAuth = null, terminalAuth = false, aroundLogin = f => f(), env, signal, handshakeMs }) {
+  signal?.throwIfAborted();
   const launch = () => startAgent({ command, args, cwd, env, onUpdate, onPermission, terminalAuth });
   let agent = launch();
+  const step = fn => handshake(agent, fn, { signal, handshakeMs });
   try {
-    let info = await agent.initialize();
+    let info = await step(() => agent.initialize());
     for (let attempt = 0; ; attempt++) {
       try {
-        await agent.newSession(cwd);
+        await step(() => agent.newSession(cwd));
         return { agent, info };
       } catch (err) {
         if (err?.code !== AUTH_REQUIRED) throw err;
@@ -320,7 +343,7 @@ export async function connect({ command, args = [], cwd, onUpdate, onPermission,
             throw Object.assign(new Error('sign-in did not finish'), { code: AUTH_REQUIRED });
           }
           agent = launch();
-          info = await agent.initialize();
+          info = await step(() => agent.initialize());
         } else {
           await agent.authenticate(method.id);
         }

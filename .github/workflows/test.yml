@@ -17,17 +17,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: install
-        run: npm install --no-audit --no-fund
       - name: syntax
-        run: node --check src/cli.js
+        run: npm run syntax
       - name: test
         run: npm test
-      # util-linux (Linux) and BSD (macOS) ship incompatible `script` CLIs.
-      # Windows has no pty helper here; the in-suite smoke test already covers TTY when available.
-      - name: real terminal test (pty, linux)
-        if: runner.os == 'Linux'
-        run: script -qec "node src/cli.js --version" /dev/null
-      - name: real terminal test (pty, macos)
-        if: runner.os == 'macOS'
-        run: script -q /dev/null node src/cli.js --version
+      - name: seeded CLI fuzz
+        run: npm run fuzz
+        env:
+          FUZZ_SEED: '6135'
+          FUZZ_ITERATIONS: '120'
+          FUZZ_WORKERS: '2'

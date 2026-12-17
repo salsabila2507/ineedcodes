@@ -5,20 +5,14 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { detect, findAgent, connect, describeUpdate, AUTH_REQUIRED } from './acp.js';
+import { detect, findAgent, connect, handshake, describeUpdate, AUTH_REQUIRED } from './acp.js';
 import { spawnSync } from 'node:child_process';
+import { acpRoute } from './routes.js';
+export { acpRoute } from './routes.js';
 
 const configDir = () => process.env.INEED_CONFIG_DIR || path.join(os.homedir(), '.ineedcodes');
 const cacheFile = () => path.join(configDir(), 'acp-models.json');
 const DAY = 24 * 60 * 60 * 1000;
-
-export function acpRoute(model) {
-  const text = String(model ?? '');
-  const cut = text.indexOf(':');
-  if (cut <= 0) return null;
-  const agent = findAgent(text.slice(0, cut));
-  return agent ? { agent, model: text.slice(cut + 1) } : null;
-}
 
 const readCache = () => {
   try {
@@ -38,7 +32,7 @@ function writeCache(all) {
 // /model twice should not pay for a process and a handshake twice.
 export async function catalogFor(agentId, { cwd = process.cwd(), fresh = false } = {}) {
   const agent = findAgent(agentId);
-  if (!agent) return null;
+  if (!agent || agent.personOnly) return null;
   const cache = readCache();
   const hit = cache[agent.id];
   if (!fresh && hit && Array.isArray(hit.models) && Date.now() - (hit.at ?? 0) < DAY) return hit;
@@ -47,15 +41,11 @@ export async function catalogFor(agentId, { cwd = process.cwd(), fresh = false }
   let session = null;
   // a slow or hung agent must not hold the model picker open forever, and the
   // connection that lands after the timeout must not survive as an orphan
-  const attempt = connect({ command: where.command, args: agent.args, cwd });
   // the model list is a nicety: an agent that is slow to answer must not hold
   // /model for eight seconds, so this probe is shorter than a real turn
   const probeMs = Number(process.env.INEED_ACP_PROBE_MS) || 3500;
-  const timer = new Promise(resolve => setTimeout(() => resolve(null), probeMs));
   try {
-    session = await Promise.race([attempt, timer]);
-    if (!session) attempt.then(late => late?.agent?.stop()).catch(() => {});
-    if (!session) return null;
+    session = await connect({ command: where.command, args: agent.args, cwd, signal: AbortSignal.timeout(probeMs) });
     const option = (session.agent.configOptions ?? []).find(o => o.category === 'model') ?? null;
     const entry = {
       at: Date.now(),
@@ -79,7 +69,7 @@ export async function catalogFor(agentId, { cwd = process.cwd(), fresh = false }
 
 // Every model of every agent this computer has, as model ids a session can pick.
 export async function acpModels({ cwd = process.cwd(), fresh = false } = {}) {
-  const found = detect().filter(a => a.found);
+  const found = detect().filter(a => a.found && !a.personOnly);
   const lists = await Promise.all(found.map(a => catalogFor(a.id, { cwd, fresh }).catch(() => null)));
   const out = [];
   found.forEach((agent, i) => {
@@ -94,9 +84,17 @@ export async function acpModels({ cwd = process.cwd(), fresh = false } = {}) {
 // a two-level walk answers anywhere else. Used to say what an agent changed.
 const SKIP = new Set(['node_modules', '.git', 'dist', 'build', '.cache', 'target', 'vendor']);
 
+function fingerprint(file) {
+  try {
+    const s = fs.lstatSync(file, { bigint: true });
+    return [s.mode, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':');
+  } catch { return 'missing'; }
+}
+
 function snapshot(cwd) {
-  const git = spawnSync('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd, encoding: 'utf8' });
+  const git = spawnSync('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.'], { cwd, encoding: 'utf8' });
   if (git.status === 0 && typeof git.stdout === 'string') {
+    const root = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8' }).stdout?.trimEnd() || cwd;
     const map = new Map();
     const records = git.stdout.split('\0');
     for (let i = 0; i < records.length; i++) {
@@ -107,7 +105,7 @@ function snapshot(cwd) {
       // a rename or a copy carries its source path as the next record: skip it,
       // or it is read as a file of its own
       if (status[0] === 'R' || status[0] === 'C') i++;
-      if (file) map.set(file, status);
+      if (file) map.set(file, status + ':' + fingerprint(path.join(root, file)));
     }
     return { kind: 'git', map };
   }
@@ -120,12 +118,7 @@ function snapshot(cwd) {
       if (SKIP.has(e.name)) continue;
       const full = path.join(dir, e.name);
       if (e.isDirectory()) walk(full, depth + 1);
-      else {
-        try {
-          const st = fs.statSync(full);
-          map.set(path.relative(cwd, full), st.size + ':' + st.mtimeMs);
-        } catch {}
-      }
+      else map.set(path.relative(cwd, full), fingerprint(full));
     }
   };
   walk(cwd, 0);
@@ -138,6 +131,7 @@ export function diffSnapshots(before, after, limit = 12) {
   for (const [file, mark] of after.map) {
     if (before.map.get(file) !== mark) out.push(file);
   }
+  for (const file of before.map.keys()) if (!after.map.has(file)) out.push(file);
   return out.slice(0, limit);
 }
 
@@ -158,15 +152,6 @@ export async function fallbackChain(model, { cwd = process.cwd(), fresh = false 
   }
   return chain;
 }
-
-// a failure that means "this agent cannot do it", as opposed to the user
-// cancelling or refusing, which must stop everything
-const triesAnother = err => {
-  if (!err) return false;
-  if (err.code === 'cancelled') return false;
-  if (err.retryWithAnotherAgent === false) return false;
-  return true;
-};
 
 // The lines an agent needs to pick up where the session is, short enough that it
 // does not re-read everything: what was asked, and how it was answered.
@@ -196,7 +181,7 @@ let briefed = new Set();
 
 // A live agent keeps the handlers of whoever is driving the current turn, so a
 // second turn (or a fallback) is never served by the previous turn's closures.
-async function open(agent, cwd, model, { onUpdate, onPermission, env }) {
+async function open(agent, cwd, model, { onUpdate, onPermission, env, signal }) {
   const key = agent.id + '|' + model + '|' + cwd;
   const cached = live.get(key);
   if (cached) {
@@ -219,7 +204,7 @@ async function open(agent, cwd, model, { onUpdate, onPermission, env }) {
   }
   let connected;
   try {
-    connected = await connect({ command: where.command, args: agent.args, cwd, onUpdate: relay.onUpdate, onPermission: relay.onPermission, terminalAuth: false, env });
+    connected = await connect({ command: where.command, args: agent.args, cwd, onUpdate: relay.onUpdate, onPermission: relay.onPermission, terminalAuth: false, env, signal });
   } catch (err) {
     // inside a session there is no room for the pick-a-sign-in prompt, so name the
     // exact command that fixes it instead of the raw protocol error
@@ -243,7 +228,7 @@ async function open(agent, cwd, model, { onUpdate, onPermission, env }) {
     }
     if (option.currentValue !== model) {
       try {
-        await client.setConfig(option.id, model);
+        await handshake(client, () => client.setConfig(option.id, model), { signal });
       } catch (err) {
         client.stop();
         throw err;
@@ -266,6 +251,7 @@ async function attempt({ model, text, cwd, hooks, signal, history, env }) {
   const route = acpRoute(model);
   if (!route) throw new Error('not an agent model: ' + model);
   const { agent, model: modelId } = route;
+  if (agent.personOnly) throw new Error(`Use ineed acp ${agent.short} directly in a terminal for a person-driven session.`);
   let answer = '';
   let touched = false;   // did the agent run or edit anything this turn?
   const onUpdate = update => {
@@ -284,37 +270,29 @@ async function attempt({ model, text, cwd, hooks, signal, history, env }) {
       try { pick = await hooks.onPermission(params); } catch { pick = null; }
       return options.find(o => o.optionId === pick)?.optionId ?? null;
     }
-    // the saved permissions mean the same here as inside ineed's own agent
-    if (hooks.acpAutoAllow) return (options.find(o => o.kind === 'allow_always') ?? options.find(o => o.kind === 'allow_once'))?.optionId ?? null;
-    const always = options.find(o => o.kind === 'allow_always');
     const once = options.find(o => o.kind === 'allow_once');
-    const reject = options.find(o => o.kind === 'reject_once') ?? options.find(o => o.kind === 'reject_always');
+    const reject = options.find(o => o.kind === 'reject_once');
     // the title is the agent's own words: keep it on one screen line, since it is
     // shown in the approval prompt untruncated
     const full = String(params?.toolCall?.title ?? 'a tool');
     const title = full.length > 60 ? full.slice(0, 59) + '…' : full;
     const kind = String(params?.toolCall?.kind ?? '');
     const category = /edit|write|move|copy/i.test(kind) ? 'edit' : 'shell';
-    const verdict = hooks.onApprove
-      ? await hooks.onApprove(category, title, {})
-      : 'always';
-    if (verdict === 'always') return (always ?? once)?.optionId ?? null;
-    if (verdict) return once?.optionId ?? always?.optionId ?? null;
-    return reject?.optionId ?? null;
+    // Session grants stay in ineed so a subsequent /perm safe can revoke them.
+    if (!once) {
+      hooks.onAcpLine?.('Permission denied: ' + title + ' has no allow-once option.');
+      return reject?.optionId ?? null;
+    }
+    const verdict = hooks.isAllowed?.(category) || await hooks.onApprove?.(category, title, {});
+    return (verdict === true || verdict === 'always' ? once : reject)?.optionId ?? null;
   };
+  const stopped = () => ({ answer: answer.trim(), changed: [], ran: [], usage: null, aborted: true, stopReason: 'stopped' });
+  if (signal?.aborted) return stopped();
   const before = snapshot(cwd);
-  // the user can interrupt while the agent is still starting up: the listener is
-  // registered first, so that Ctrl+C during the handshake is not dropped
-  let opening = null;
-  const stopOpening = () => { try { opening?.stop(); } catch {} };
-  signal?.addEventListener('abort', stopOpening, { once: true });
-  const client = await open(agent, cwd, modelId, { onUpdate, onPermission, env })
-    .finally(() => signal?.removeEventListener('abort', stopOpening));
-  opening = client;
-  if (signal?.aborted) {
-    try { client.cancel(); } catch {}
-    return { answer: answer.trim(), changed: [], ran: [], usage: null, aborted: true, stopReason: 'stopped' };
-  }
+  let client;
+  try { client = await open(agent, cwd, modelId, { onUpdate, onPermission, env, signal }); }
+  catch (err) { if (signal?.aborted) return stopped(); throw err; }
+  if (signal?.aborted) return stopped();
   // the agent keeps its own conversation from here, so it is told the session's
   // story once, in a few lines, instead of being handed the whole transcript
   const brief = briefed.has(client) ? '' : briefFrom(history);
@@ -327,7 +305,8 @@ async function attempt({ model, text, cwd, hooks, signal, history, env }) {
   try {
     hooks.onText?.('');
     const res = await client.prompt(payload);
-    return { answer: answer.trim(), changed: diffSnapshots(before, snapshot(cwd)), ran: [], usage: null, stopReason: res?.stopReason ?? 'end_turn', touched };
+    const aborted = Boolean(signal?.aborted || res?.stopReason === 'cancelled');
+    return { answer: answer.trim(), changed: diffSnapshots(before, snapshot(cwd)), ran: [], usage: null, aborted, stopReason: aborted ? 'stopped' : res?.stopReason ?? 'end_turn', touched };
   } catch (err) {
     if (err && typeof err === 'object' && touched) err.touched = true;
     if (signal?.aborted || err?.code === 'cancelled') {
@@ -339,42 +318,10 @@ async function attempt({ model, text, cwd, hooks, signal, history, env }) {
   }
 }
 
-// One turn, with the agent the user picked first. If that agent cannot finish,
-// the same task is tried on the next agent this machine has, and the user is told
-// which one answered: a broken agent should never be the end of the work.
-export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, signal, history = [], env, fallback = true }) {
-  // the chosen agent runs first, and the other agents are looked up only after it
-  // fails: probing every installed agent up front made every turn slow
-  const tried = [];
-  let queue = [model];
-  let last = null;
-  while (queue.length) {
-    const candidate = queue.shift();
-    tried.push(candidate);
-    try {
-      const result = await attempt({ model: candidate, text, cwd, hooks, signal, history, env });
-      // an interrupted turn is not a failure, and a turn that already ran tools or
-      // edited files must not be repeated somewhere else
-      const empty = !result.aborted && result.stopReason !== 'cancelled' && !result.touched
-        && !String(result.answer ?? '').trim();
-      if (empty) throw new Error('the agent finished without an answer');
-      if (tried.length > 1) hooks.onFallback?.(candidate, null);
-      return result;
-    } catch (err) {
-      last = err;
-      if (signal?.aborted || !triesAnother(err) || !fallback) throw err;
-      // the turn threw after it already ran a tool or edited a file: repeating it
-      // on another agent would edit the same file twice
-      if (err?.touched) throw err;
-      if (!queue.length) {
-        const chain = await fallbackChain(model, { cwd }).catch(() => [model]);
-        queue = chain.filter(c => !tried.includes(c));
-      }
-      if (!queue.length) throw err;
-      hooks.onFallback?.(queue[0], err);
-    }
-  }
-  throw last ?? new Error('no agent could run this');
+export async function acpTurn({ model, text, cwd = process.cwd(), hooks = {}, signal, history = [], env }) {
+  const result = await attempt({ model, text, cwd, hooks, signal, history, env });
+  if (!result.aborted && result.stopReason !== 'cancelled' && !result.touched && !result.answer) throw new Error('the agent finished without an answer');
+  return result;
 }
 
 // A session reset (/clear, /new, /resume) must not keep talking to an agent that

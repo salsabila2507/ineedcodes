@@ -1,5 +1,6 @@
 // agent.js: the loop. objective -> reason -> tool call -> observe real result -> repeat -> verify -> report.
 
+import { isAllowed } from './permissions.js';
 import { chat, normalizeContent } from './provider.js';
 import { TOOLS, runTool, shellRun, isDestructive, isReadOnlyTool, GIT_TOOL_DEFS, runGitTool } from './tools.js';
 import { fetchUrl, webSearch } from './web.js';
@@ -119,7 +120,7 @@ function workerResultText(r) {
   return `Worker ${r.id} [${r.status}]: ${String(r.summary).slice(0, 800)}.${files}${cmds}`;
 }
 
-async function runWorker(cfg, spec, cwd, depth, hooks, parentSignal) {
+async function runWorker(cfg, spec, cwd, depth, hooks, parentSignal, { meter, skipMemory }) {
   const roleName = ROLES[spec.input.role] ? spec.input.role : 'research';
   const role = ROLES[roleName];
   const objective = String(spec.input.objective ?? '')
@@ -130,7 +131,6 @@ async function runWorker(cfg, spec, cwd, depth, hooks, parentSignal) {
     onApprove: hooks.onApprove,
     approved: hooks.approved,
     onNote: hooks.onNote,
-    onUsage: hooks.onUsage,
     // worker progress belongs to the worker's own line, not in the lead's stream
     onWorkStart: label => hooks.onWorkerWork?.(spec.id, String(label ?? '').replace(/^running: /, '')),
     onWorkEnd: () => hooks.onWorkerWork?.(spec.id, null)
@@ -141,6 +141,8 @@ async function runWorker(cfg, spec, cwd, depth, hooks, parentSignal) {
       toolFilter: role.tools,
       worker: { id: spec.id, role: roleName, prompt: role.prompt },
       parentSignal,
+      meter,
+      skipMemory,
       modelOverride: cfg.models?.[roleName] ?? cfg.models?.worker ?? null
     });
     return { id: spec.id, role: roleName, status: res.aborted ? 'incomplete' : 'completed', summary: res.answer || '(no output)', files: res.changed, commands: res.ran };
@@ -173,6 +175,32 @@ const CHITCHAT = /^(?:h(?:a|e)ll?o+|hai+|hi+|hey+|halo+|yo+|hola|hallo+|p(?:agi|
 export function isChitChat(objective) {
   const t = String(objective ?? '').trim().replace(/[\u{1F300}-\u{1FAFF}\u2600-\u27BF]/gu, '').trim();
   return t.length > 0 && t.length <= 40 && CHITCHAT.test(t);
+}
+
+function taskMeter(limit, hooks) {
+  const usage = { input: 0, output: 0 };
+  let warned = false;
+  const reached = () => limit > 0 && usage.input + usage.output >= limit;
+  return {
+    usage, reached,
+    async chat(cfg, messages, tools, signal, onDelta, onNote) {
+      const beforeRequest = () => { if (reached()) throw Object.assign(new Error('Task token budget reached'), { noRetry: true }); };
+      const msg = await chat(cfg, messages, tools, signal, onDelta, onNote, { beforeRequest });
+      if (msg._usage) {
+        const wasReached = reached();
+        usage.input += msg._usage.input;
+        usage.output += msg._usage.output;
+        hooks.onUsage?.({ ...usage });
+        const total = usage.input + usage.output;
+        if (reached() && !wasReached) hooks.onNote?.(`stopped: token budget of ${limit} tokens reached. Raise tokenBudget in the config, or say continue.`);
+        else if (!warned && !reached() && limit && total > limit * 0.8) {
+          warned = true;
+          hooks.onNote?.(`${total} of the ${limit} token budget used`);
+        }
+      }
+      return msg;
+    }
+  };
 }
 
 export async function runObjective(cfg, objective, cwd, history, hooks = {}, extra = {}) {
@@ -264,10 +292,9 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
   ];
   const changed = new Set();
   const ran = [];
-  const budget = Math.max(0, Number(cfg.tokenBudget) || 0);
-  let budgetWarned = false;
+  const meter = extra.meter ?? taskMeter(Math.max(0, Number(cfg.tokenBudget) || 0), hooks);
   const todos = [];
-  const usage = { input: 0, output: 0 };
+  const { usage } = meter;
   let answer = '';
   let lastShown = '';
   // notes typed mid-task, injected at safe points; a steer can also interrupt an in-flight call
@@ -290,13 +317,13 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
         ctrl = new AbortController();
         hooks.onRunStart?.(ctrl);
       }
-      if (ctrl.signal.aborted) break;
+      if (ctrl.signal.aborted || meter.reached()) break;
       drainSteerInto();
       slimToolResults(messages);
       let msg;
       try {
         hooks.onThinkingStart?.();
-        msg = await chat(roleCfg, messages, tools, ctrl.signal, hooks.onDelta, hooks.onNote);
+        msg = await meter.chat(roleCfg, messages, tools, ctrl.signal, hooks.onDelta, hooks.onNote);
         hooks.onThinkingEnd?.();
       } catch (err) {
         hooks.onThinkingEnd?.();
@@ -310,10 +337,10 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
           step--; // redo this step with the steer included
           continue;
         }
-        if (ctrl.signal.aborted) break;
+        if (ctrl.signal.aborted || meter.reached()) break;
         throw err;
       }
-      if (msg._usage) { usage.input += msg._usage.input; usage.output += msg._usage.output; hooks.onUsage?.({ ...usage }); }
+      if (meter.reached()) break;
       // a reply cut off by the output limit is not the finished answer: say so,
       // and ask the model to carry on from where it stopped
       if (msg._truncated) {
@@ -321,22 +348,6 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
       }
       const { _usage, _truncated, ...cleanMsg } = msg;
       messages.push(cleanMsg);
-      if (budget) {
-        const spentTokens = usage.input + usage.output;
-        const fmtBudget = n => n >= 1000 ? Math.round(n / 1000) + 'k' : String(n);
-        if (!budgetWarned && spentTokens > budget * 0.8) {
-          budgetWarned = true;
-          hooks.onNote?.(`${fmtBudget(spentTokens)} of the ${fmtBudget(budget)} token budget used`);
-        }
-        if (spentTokens > budget) {
-          hooks.onNote?.(`stopped: token budget of ${fmtBudget(budget)} tokens reached. Raise tokenBudget in the config, or say continue.`);
-          return {
-            answer: answer || `Stopped after ${Math.round(spentTokens / 1000)}k tokens: the token budget for this task was reached.`,
-            changed: [...changed], ran, todos: [...todos], usage: { ...usage },
-            aborted: true, stopped: false, stopReason: 'budget'
-          };
-        }
-      }
       const text = normalizeContent(msg.content);
       if (text && text !== lastShown) {
         hooks.onText?.(text);
@@ -372,17 +383,21 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
         });
         const runOne = async s => {
           hooks.onAgentStart?.(s.id, s.input);
-          const r = await runWorker(cfg, s, cwd, depth, hooks, ctrl.signal);
+          const r = await runWorker(cfg, s, cwd, depth, hooks, ctrl.signal, { meter, skipMemory: extra.skipMemory });
           hooks.onAgentEnd?.(s.id, r);
           spawnResults.set(s.call.id, r);
         };
-        const maxParallel = Math.min(8, Math.max(1, Number(cfg.maxWorkers) || 4));
-        const readonly = specs.filter(s => ROLES[s.role].readonly).slice(0, maxParallel);
+        const maxParallel = Math.min(8, Math.max(1, Math.floor(Number(cfg.maxWorkers) || 4)));
+        const readonly = specs.filter(s => ROLES[s.role].readonly);
         const writers = specs.filter(s => !ROLES[s.role].readonly);
         for (let i = 0; i < readonly.length; i += maxParallel) {
+          if (meter.reached() || ctrl.signal.aborted) break;
           await Promise.all(readonly.slice(i, i + maxParallel).map(runOne));
         }
-        for (const s of writers) await runOne(s);
+        for (const s of writers) {
+          if (meter.reached() || ctrl.signal.aborted) break;
+          await runOne(s);
+        }
       }
 
       // side-effect free reads run together: a model that asks for five files
@@ -416,7 +431,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
           const m = mcpMap.get(call.function?.name);
           // an MCP tool can do anything on this machine, so it sits behind the
           // shell permission, not behind the network one
-          let mcpAllowed = cfg.permShell === 'allow' || hooks.approved?.has('shell') || hooks.approved?.has('mcp');
+          let mcpAllowed = isAllowed(cfg, hooks.approved, 'mcp');
           if (!mcpAllowed && canAsk) {
             const verdict = await hooks.onApprove('shell', 'MCP tool: ' + m.tool, input);
             if (verdict === 'always') hooks.approved?.add('mcp');
@@ -440,7 +455,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
           } else if (!def) {
             result = { output: `Unknown tool: ${call.function?.name}` };
           } else {
-            let allowedNow = !def.mutating || cfg.permEdit === 'allow' || hooks.approved?.has('edit');
+            let allowedNow = !def.mutating || isAllowed(cfg, hooks.approved, 'edit');
             if (!allowedNow && canAsk) {
               const verdict = await hooks.onApprove('edit', call.function?.name, input);
               if (verdict === 'always') hooks.approved?.add('edit');
@@ -449,14 +464,14 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
             result = allowedNow ? runGitTool(call.function?.name, input, cwd) : { output: `Denied: the user did not approve ${call.function?.name}.` };
           }
         } else if (call.function?.name === 'fetch_url') {
-          if (cfg.permNet === 'ask' && !hooks.approved?.has('net') && canAsk) {
+          if (!isAllowed(cfg, hooks.approved, 'net') && canAsk) {
             const verdict = await hooks.onApprove('net', 'fetch_url', input);
             if (verdict === 'always') hooks.approved?.add('net');
             if (!verdict) result = { output: 'Denied: the user did not approve network access.' };
           }
           if (!result) result = await fetchUrl(input.url, ctrl.signal, { allowLocal: cfg.netLocal === true });
         } else if (call.function?.name === 'web_search') {
-          if (cfg.permNet === 'ask' && !hooks.approved?.has('net') && canAsk) {
+          if (!isAllowed(cfg, hooks.approved, 'net') && canAsk) {
             const verdict = await hooks.onApprove('net', 'web_search', input);
             if (verdict === 'always') hooks.approved?.add('net');
             if (!verdict) result = { output: 'Denied: the user did not approve network access.' };
@@ -469,7 +484,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
             if (!def) {
               result = { output: `Unknown tool: ${call.function?.name}` };
             } else {
-            let allowedNow = !def.mutating || cfg.permShell === 'allow' || hooks.approved?.has('shell');
+            let allowedNow = !def.mutating || isAllowed(cfg, hooks.approved, 'shell');
             if (!allowedNow && canAsk) {
               const verdict = await hooks.onApprove('shell', call.function?.name, input);
               if (verdict === 'always') hooks.approved?.add('shell');
@@ -482,7 +497,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
           if (plan) result = { output: 'Refused: plan mode is read only. Switch to build mode with /build.' };
           else if (isDestructive(String(input.command ?? ''))) {
             result = { output: 'Refused: that command is destructive. Run it yourself if you are sure.' };
-          } else if (cfg.permShell !== 'allow' && !hooks.approved?.has('shell')) {
+          } else if (!isAllowed(cfg, hooks.approved, 'shell')) {
             const verdict = canAsk ? await hooks.onApprove('shell', 'shell', input) : true; // cannot ask: CI-style allow
             if (verdict === 'always') hooks.approved?.add('shell');
             if (!verdict) {
@@ -510,7 +525,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
             const name = call.function?.name;
             const isEdit = ['write_file', 'edit_file', 'delete_file', 'copy_file', 'move_file'].includes(name);
             let allowedNow = true;
-            if (isEdit && cfg.permEdit !== 'allow' && !hooks.approved?.has('edit')) {
+            if (isEdit && !isAllowed(cfg, hooks.approved, 'edit')) {
               const verdict = canAsk ? await hooks.onApprove('edit', name, input) : true; // cannot ask: CI-style allow
               if (verdict === 'always') hooks.approved?.add('edit');
               allowedNow = Boolean(verdict);
@@ -527,7 +542,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
                 const abs = path.resolve(cwd, String(input.path ?? ''));
                 try {
                   const { humanizeFile } = await import('./humanize.js');
-                  const hr = await humanizeFile(cfg, abs, ctrl.signal, { root: cwd, expected: String(input.content ?? '') });
+                  const hr = await humanizeFile(cfg, abs, ctrl.signal, { root: cwd, expected: String(input.content ?? ''), chat: meter.chat });
                   if (hr.changed) hooks.onNote?.(`humanized copy in ${String(input.path)}`);
                 } catch {}
               }
@@ -539,7 +554,8 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
         if (!result || typeof result.output !== 'string') {
           return { output: `Error: the tool ${call.function?.name} did not produce a result.`, resultRendered };
         }
-        return { output: result.output.slice(0, 20_000), resultRendered };
+        const isFileRead = ['read_file', 'read_file_range'].includes(call.function?.name);
+        return { output: isFileRead ? result.output : result.output.slice(0, 20_000), resultRendered };
       };
       const safeCall = async call => {
         try {
@@ -549,7 +565,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
         }
       };
 
-      const PARALLEL_READS = Math.min(8, Math.max(2, Number(cfg.parallelReads) || 6));
+      const PARALLEL_READS = Math.min(8, Math.max(1, Number(cfg.parallelReads) || 6));
       const runReadGroup = async group => {
         const readCache = new Map(); // a write between groups invalidates every read
         const out = new Array(group.length);
@@ -569,6 +585,7 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
       };
 
       for (let ci = 0; ci < calls.length;) {
+        if (meter.reached()) break;
         if (ctrl.signal.aborted) {
           for (const skipped of calls.slice(ci)) messages.push({ role: 'tool', tool_call_id: skipped.id, content: 'Skipped: the task was stopped.' });
           break;
@@ -620,6 +637,10 @@ export async function runObjective(cfg, objective, cwd, history, hooks = {}, ext
     hooks.onRunEnd?.();
   }
   const stopped = ctrl.signal.aborted;
+  if (meter.reached()) return {
+    answer: answer || `Stopped after ${usage.input + usage.output} tokens: the token budget for this task was reached.`,
+    changed: [...changed], ran, todos: [...todos], usage: { ...usage }, aborted: true, stopped: false, stopReason: 'budget'
+  };
   // distinguish a user stop from the step limit: the report line differs
   // ("Stopped" vs "ran out of steps"), and a step-limit stop is retryable
   return {

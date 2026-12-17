@@ -3,16 +3,18 @@
 // composer, and a compact bottom bar (model / reasoning / working directory).
 // Falls back to a plain REPL (same commands) when stdout is not a TTY, so tests and pipes keep working.
 
+import { isAllowed, permissionKeys, setPermissions } from './permissions.js';
 import * as readline from 'node:readline';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
-import { clearConfig, normalize, saveConfig, addProvider, removeProvider, providerNames } from './config.js';
+import { routeId } from './routes.js';
+import { normalize, saveConfig, addProvider, removeProvider, providerNames } from './config.js';
 import { switchProviderLive, isUnreachable, usesBuiltinGateway, recoveryPrompt } from './switch.js';
 import { runObjective, pushTurn, MAX_STEPS } from './agent.js';
 import { fetchModels, filterModels } from './provider.js';
 import { makeInput, bold, dim, red, green, yellow, cyan, gray, trunc, BANNER, logo, startSpinner, VERSION, userBlock, T, setTheme, getTheme, themeNames, bgOn, fgOn, fgOff, resetOff, screen, visLen, cpWidth } from './ui.js';
-import { wizard } from './wizard.js';
+import { wizard, confirmReset, setupAnswer } from './wizard.js';
 import { canPickInteractive, pickInteractive } from './picker.js';
 import { getMemoryProvider, ICMAdapter } from './memory.js';
 import { saveSession, listSessions, loadSession } from './sessions.js';
@@ -198,11 +200,12 @@ async function compactHistory(cfg, history, hooks = {}) {
   const old = history.slice(0, cut);
   const rest = history.slice(cut);
   const digest = old.map(m => `${m.role}: ${String(m.content ?? '').replaceAll('\n', ' ').slice(0, 160)}`).join('\n');
+  if (acpRoute(cfg.model)) return [{ role: 'user', content: '[local checkpoint]\n' + digest.slice(0, 1200) }, ...rest];
   try {
     const { chat } = await import('./provider.js');
     const msg = await chat({ ...cfg, reasoning: 'low' }, [
       { role: 'user', content: `Summarize this conversation into a factual checkpoint: goals, decisions, files touched, unresolved work. Max 12 lines. No prose flourish.\n---\n${digest.slice(0, 10_000)}` }
-    ]);
+    ], undefined, hooks.signal);
     const summary = String(msg.content ?? '').trim();
     if (summary.length > 20) {
       hooks.onNote?.(`compacted ${cut} turns into a checkpoint (${(size / 1000).toFixed(0)}k -> ${((summary.length + rest.reduce((n, m) => n + (m.content?.length ?? 0) + 24, 0)) / 1000).toFixed(0)}k chars)`);
@@ -270,19 +273,20 @@ function wrapPlain(t, width) {
   return out;
 }
 
-export async function startSession(cfg, { fresh = false, resume = null, resumeId = null } = {}) {
+export async function startSession(cfg, { fresh = false, resume = null, resumeId = null, resumeRoute = null } = {}) {
   const state = normalize(cfg);
   setTheme(state.theme);   // theme tokens color the whole TUI from the first paint
   let history = resume?.length ? [...resume] : [];
+  let historyRoute = resume?.length ? resumeRoute : routeId(state);
   let busy = false;
   let activeRun = null;
   let mode = state.mode;
   let lastSigint = 0;
   let closed = false;
   const approved = new Set(); // session-wide "always allow" grants
+  const effective = cat => isAllowed(state, approved, cat) ? 'allow' : 'ask';
   const pendingLines = [];
   const steerQueue = [];      // notes typed while a task runs, injected mid-task
-  const pendingAnswers = [];  // y/n typed before a question appeared, for that question
 
   // Full-screen TUI: great in ANSI terminals (Linux/macOS/Windows Terminal), but
   // legacy Windows consoles garble alt-screen sequences. On win32 the TUI turns on
@@ -340,8 +344,9 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   // a time. Nothing is dropped and nothing overtakes anything.
   let pumpingHeld = false;
   let eofPending = false;
+  let modelPickerLoading = false;
   const pumpHeld = () => {
-    if (ask.busy() || ask.held()) return;   // a question owns the next line
+    if (ask.busy() || ask.held() || setupActive) return;   // a question owns the next line
     const line = ask.peek();
     if (line == null) {
       if (eofPending && !busy) doExit();
@@ -349,7 +354,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     }
     if (!handleRef) { setTimeout(pumpHeld, 30); return; }
     // while a task runs, a held line is a live steer and must not wait for it
-    if (busy) {
+    if (busy && !modelPickerLoading) {
       ask.take();
       void handleRef(line);
       pumpHeld();
@@ -411,7 +416,18 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   let rlClosed = false;   // set when readline has closed (EOF) but a task still runs
   // Paste coalescing works on any real terminal (Windows consoles included).
   // Pipes and tests keep the exact line-by-line behavior.
-  const ask = makeInput(rl, process.stdout.isTTY ? dispatchLine : (l => { ask.hold(l); pumpHeld(); }), p => { askPending = p; if (!p) pumpHeld(); });
+  const readAnswer = makeInput(rl, process.stdout.isTTY ? dispatchLine : (l => { ask.hold(l); pumpHeld(); }), p => { askPending = p; if (!p) pumpHeld(); });
+  const ask = Object.assign((q, opts = {}) => {
+    let staleComposer = false;
+    if (opts.fresh && TUI) {
+      staleComposer = Boolean(pasteCapture || stagedPaste || typedAhead);
+      if (pasteCapture) pasteCapture.discard = true;
+      stagedPaste = ''; typedAhead = '';
+      if (menuOpen) clearMenu();
+    }
+    const answer = readAnswer(q, opts);
+    return staleComposer ? answer.then(() => opts.onEof ?? '') : answer;
+  }, readAnswer);
   if (TUI) rl._writeToOutput = s => { if (askPending) process.stdout.write(s); };
   // EOF (Ctrl+D or closed pipe): exit cleanly, unless a task is still running
   rl.on('close', () => {
@@ -458,7 +474,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     // line out of thirty. Print plainly there and let the prompt redraw itself.
     if (legacyConsole || process.env.INEED_NO_REPAINT === '1') return console.log(lines);
     const typed = rl.line ?? '';
-    if (busy && !typed) return console.log(lines);   // nothing on the input line to protect
+    if (!typed) return console.log(lines);
     try {
       const { rows } = rl.getCursorPos();
       readline.cursorTo(process.stdout, 0);
@@ -469,9 +485,30 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       process.stdout.write('\r' + ' '.repeat(cols) + '\r');
     }
     console.log(lines);
+    rl.prevRows = 0; // input is being redrawn on a new line, not its old wrapped rows
     try { rl._refreshLine?.(); } catch { plainPrompt(); }
   };
   const say = TUI ? lines => tuiPrint(lines) : lines => plainSay(lines);
+
+  function checkpoint(warn = say) {
+    try {
+      sessionId = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, route: historyRoute, history });
+      return sessionId;
+    } catch (err) {
+      warn(yellow('Session not saved: ' + err.message));
+      return null;
+    }
+  }
+
+  function bindHistory() {
+    const next = routeId(state);
+    if (historyRoute === next) return;
+    if (history.length) say(dim('  Different or unknown conversation route. Starting fresh; the old transcript stays local.'));
+    history = [];
+    historyRoute = next;
+    sessionId = null;
+    resetAgents();
+  }
 
   function doExit() {
     closed = true;
@@ -483,7 +520,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     // save whatever happened and hand back the resume code
     let code = null;
     if (history.length) {
-      try { code = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, history }); } catch {}
+      code = checkpoint(console.error);
     }
     console.log(dim('Goodbye.'));
     if (code) {
@@ -518,9 +555,15 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     return options[n - 1].value;
   }
 
+  function saveSettings(patch) {
+    Object.assign(state, saveConfig({ ...state, ...patch }));
+    setPermissions(state, approved, patch);
+    mode = state.mode;
+    if (TUI) drawStatus();
+  }
+
   function applyModelSuffix(value) {
-    Object.assign(state, normalize({ ...state, modelSuffix: value }));
-    try { saveConfig(state); } catch {}
+    saveSettings({ modelSuffix: value });
     say(green('  ✓ ') + T.text(state.modelSuffix
       ? 'model list: only names ending with "' + state.modelSuffix + '"'
       : 'model list: all models') + T.muted('  pick one now: /model'));
@@ -535,6 +578,16 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   }
 
   async function pickModel() {
+    modelPickerLoading = true;
+    try { await pickCatalogModel(); }
+    finally {
+      // A choice typed while fetching a failed/empty catalog is not a task.
+      if (modelPickerLoading && ask.peek() != null && !ask.peek().startsWith('/')) ask.take();
+      modelPickerLoading = false;
+    }
+  }
+
+  async function pickCatalogModel() {
     let models = [];
     const op = new AbortController();
     activeOp = op;
@@ -593,6 +646,8 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     if (chosen === null) {
       // plain REPL: the numbered list must actually be visible to pick from
       ordered.forEach((m, i) => say(`   ${i + 1}. ${m}`));
+      if (ask.peek()?.startsWith('/')) return;
+      modelPickerLoading = false;
       const pick = await ask('   Model (number or full id, empty = keep current): ');
       const t = pick.trim();
       if (!t) return;
@@ -607,8 +662,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         return;
       }
     }
-    Object.assign(state, normalize({ ...state, model: chosen }));
-    try { saveConfig(state); } catch {}
+    saveSettings({ model: chosen });
     say(green('   Model: ' + state.model));
     if (TUI) drawStatus();
   }
@@ -675,22 +729,22 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   }
 
   async function addProviderFlow(name) {
-    name = String(name ?? '').trim() || (await ask('   provider name (e.g. openai, local): ')).trim();
-    if (!name) return false;
     const wasBusy = busy;
     busy = true;
     try {
       return await inPlainSetup(async () => {
+        name = String(name ?? '').trim() || (await setupAnswer(ask, '   provider name (e.g. openai, local): ')).trim();
+        if (!name) return false;
         say(dim(`   Setting up provider "${name}"...`));
-        const prof = await wizard(ask, { fromCommand: true, save: false });
+        const prof = await wizard(ask, { save: false });
         const next = addProvider(state, name, prof);
         if (!next) throw new Error('could not save the provider');
         Object.assign(state, normalize(next));   // addProvider already saved it
         say(green(`   Provider "${name}" saved and active.`) + T.muted('  ' + state.baseUrl + '  model: ' + state.model));
         return true;
       });
-    } catch {
-      say(red('   Setup aborted. Nothing changed.'));
+    } catch (err) {
+      say(red(err.aborted ? '   Setup aborted. Nothing changed.' : '   Could not save provider. Nothing changed.'));
       // a hidden key typed at a cancelled question stays in rl.line otherwise, and
       // the next Enter sends it as a task
       clearQuestionLine();
@@ -806,16 +860,6 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         say(fmtResultLine(lastToolName ?? '', out));
       },
       onText: t => { stop(); },
-      onFallback: (next, err) => {
-        stop();
-        if (err) {
-          // the failed agent's half answer must not run into the next one's
-          lastStreamedForHooks = '';
-          say(T.muted('  ◇ that agent could not finish (' + trunc(String(err.message ?? err), 50) + '), trying ') + T.text(next));
-        } else {
-          say(T.muted('  ◇ answered by ') + T.text(next));
-        }
-      },
       onAcpLine: line => {
         stop();
         // an agent names its tools in its own words: keep one screen line
@@ -874,6 +918,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         drainSteer: () => steerQueue.splice(0),
       onSteer: list => { for (const s of list) say(T.warning('  ↳ steer: ') + T.text(s)); },
       onApprove: async (cat, name, input2) => {
+        if (ask.busy()) return false;
         stop();
         // show what will actually happen: the path or the command, not a slice of JSON
         const detail = input2?.command ? String(input2.command)
@@ -883,14 +928,12 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         const overwrites = (name === 'write_file' || name === 'copy_file' || name === 'move_file') && input2?.path
           && fs.existsSync(path.resolve(process.cwd(), String(input2.path))) ? T.warning('  (overwrites an existing file)') : '';
         say(T.warning('  ⚠ approval needed') + ' ' + T.command(name) + (detail ? T.muted(' ' + detail) : '') + overwrites);
-        const a = pendingAnswers.length
-          ? pendingAnswers.shift()
-          : await ask('     [y] once (Enter) · [a] this session · [s] always (save) · [n] no: ', { onEof: 'n' });
+        const a = await ask('     [y] once (Enter) · [a] this session · [s] always (save) · [n] no: ', {
+          fresh: true, onEof: 'n', signal: activeRun?.signal
+        });
         const c = a.trim().toLowerCase();
         if (c === 's' || c === 'save' || c === 'simpan') {
-          approved.add(cat);
-          if (cat === 'edit') Object.assign(state, normalize({ ...state, permEdit: 'allow' }));
-          if (cat === 'shell') Object.assign(state, normalize({ ...state, permShell: 'allow' }));
+          setPermissions(state, approved, { [permissionKeys[cat]]: 'allow' });
           saveConfig(state);
           say(T.success('     ✓ always allowed') + T.muted('  saved to config. /perm safe to undo.'));
           return 'always';
@@ -910,13 +953,14 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         return false;
       },
       approved,
-      acpAutoAllow: state.permEdit === 'allow' && state.permShell === 'allow',
+      isAllowed: category => isAllowed(state, approved, category),
       onRunStart: c => { activeRun = c; },
       onRunEnd: () => { activeRun = null; stop(); }
     };
   }
 
   async function runTask(input, retries = 0) {
+    bindHistory();
     busy = true;
     // plain terminal: text typed during the task repaints as "  > ..." on its
     // own line instead of the full session prompt (restored by plainPrompt)
@@ -961,7 +1005,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       const cop = new AbortController(); activeOp = cop;
       try { history = await compactHistory(state, history, { onNote: n => say(T.muted('  ◇ ' + n)), signal: cop.signal }); } catch {}
       finally { if (activeOp === cop) activeOp = null; }
-      try { sessionId = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, history }); } catch {}
+      checkpoint();
       if (res.aborted) {
         if (res.stopReason === 'budget') {
           say(T.warning('  ■ Out of token budget') + T.muted(' - stopped before the task finished, so the bill stays bounded.'));
@@ -999,7 +1043,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       stopSpinner();
       stopWork();
       history = pushTurn(history, input, { answer: '(task failed: ' + err.message + ')' });
-      try { sessionId = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, history }); } catch {}
+      checkpoint();
       say(T.error('  ✗ ' + err.message) + T.muted('  context kept.'));
       if (err.partial?.changed?.length) say('  ' + T.muted('files already changed: ') + T.text(err.partial.changed.join(', ')));
       if (err.partial?.ran?.length) say('  ' + T.muted(`commands already run: ${err.partial.ran.length}`) + T.muted(' (last: ') + T.text(trunc(String(err.partial.ran[err.partial.ran.length - 1]), 60)) + T.muted(')'));
@@ -1020,17 +1064,21 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         const lastGood = state.lastGood && state.lastGood !== state.model ? prettyModel(state.lastGood) : '';
         const a = (await ask(recoveryPrompt({ unreachable, lastGood }))).trim().toLowerCase();
         // awaited so finally does not clear busy/activeRun while the retry runs
-        if (a === 'm') { await pickModel(); retrying = true; return await runTask(input, retries + 1); }
+        const retry = async () => {
+          if (historyRoute !== routeId(state)) { bindHistory(); say(dim('  Task not forwarded. Enter a new task for this route.')); return; }
+          retrying = true; return await runTask(input, retries + 1);
+        };
+        if (a === 'm') { await pickModel(); return await retry(); }
         if (a === 'p') {
           const changed = await recoverProvider();
-          if (changed) { retrying = true; return await runTask(input, retries + 1); }
+          if (changed) return await retry();
           say(T.muted('  provider unchanged. Later: /provider or /provider add'));
         }
         if (a === 'l' && state.lastGood && state.lastGood !== state.model) {
           Object.assign(state, normalize({ ...state, model: state.lastGood }));
           try { saveConfig(state); } catch {}
           say(green('  Model: ' + state.model));
-          retrying = true; return await runTask(input, retries + 1);
+          return await retry();
         }
         if (a === 'r') { retrying = true; return await runTask(input, retries + 1); }
       }
@@ -1041,9 +1089,6 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       stopSpinner();
       busy = false;
       activeRun = null;
-      // an answer typed during a task that never asked a question must not
-      // survive to approve something later: only this turn may use it
-      pendingAnswers.length = 0;
       if (!retrying) await afterTask();
     }
   }
@@ -1108,23 +1153,21 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     '/config': async () => {
       const allowText = v => v === 'allow' ? 'always allowed' : 'asks first';
       const save = (patch, msg) => {
-        Object.assign(state, normalize({ ...state, ...patch }));
-        try { saveConfig(state); } catch {}
+        saveSettings(patch);
         say(green('  ✓ ') + T.text(msg));
-        if (TUI) drawStatus();
       };
-      const permChoices = (key, what) => ({
-        current: allowText(state[key]),
+      const permChoices = (category, what) => ({
+        current: allowText(effective(category)),
         choices: [
           { label: 'Always allowed', hint: 'faster, it never stops to ask', value: 'allow' },
           { label: 'Ask me every time', hint: 'safest, recommended when you are starting out', value: 'ask' }
-        ].map(c => ({ ...c, current: c.value === state[key] })),
-        apply: v => save({ [key]: v }, what + ': ' + allowText(v))
+        ].map(c => ({ ...c, current: c.value === effective(category) })),
+        apply: v => save({ [permissionKeys[category]]: v }, what + ': ' + allowText(v))
       });
       const buildSettings = () => [
-        { label: 'May it change files?', question: 'Permission to change files?', ...permChoices('permEdit', 'change files') },
-        { label: 'May it run commands?', question: 'Permission to run commands?', ...permChoices('permShell', 'run commands') },
-        { label: 'May it use the internet?', question: 'Permission to use the internet?', ...permChoices('permNet', 'use the internet') },
+        { label: 'May it change files?', question: 'Permission to change files?', ...permChoices('edit', 'change files') },
+        { label: 'May it run commands?', question: 'Permission to run commands?', ...permChoices('shell', 'run commands') },
+        { label: 'May it use the internet?', question: 'Permission to use the internet?', ...permChoices('net', 'use the internet') },
         {
           label: 'Work mode', question: 'May the agent change files?',
           current: mode === 'plan' ? 'plan (read only)' : 'build (can change files)',
@@ -1132,12 +1175,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
             { label: 'Build', hint: 'it creates and edits files for you', value: 'build', current: mode !== 'plan' },
             { label: 'Plan', hint: 'read only: it looks and suggests, changes nothing', value: 'plan', current: mode === 'plan' }
           ],
-          apply: v => {
-            mode = v;
-            Object.assign(state, normalize({ ...state, mode }));
-            say(green('  ✓ ') + T.text('mode: ' + (v === 'plan' ? 'plan (read only)' : 'build (can change files)')));
-            if (TUI) drawStatus();
-          }
+          apply: v => save({ mode: v }, 'mode: ' + (v === 'plan' ? 'plan (read only)' : 'build (can change files)'))
         },
         {
           label: 'Answer length', question: 'How long should answers be?',
@@ -1200,7 +1238,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       say(T.muted('  ── settings ──'));
       settings.forEach((s, i) => say('  ' + ((i + 1) + '. ' + s.label).padEnd(30) + T.text(s.current)));
       say('  ' + T.muted('provider  ') + T.text(state.provider || '(none)') + T.muted('   ' + state.baseUrl + '   change: /provider'));
-      say('  ' + T.muted('API key   ') + T.muted('saved, hidden'));
+      say('  ' + T.muted('API key   ') + T.muted(state.apiKey ? 'set, hidden' : 'not set'));
       const n = (await ask('  change what? (number, Enter to quit): ')).trim();
       if (!n) return;
       const s = settings[Number(n) - 1];
@@ -1209,9 +1247,8 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     },
     '/theme': async arg => {
       const apply = v => {
+        saveSettings({ theme: v });
         setTheme(v);
-        Object.assign(state, normalize({ ...state, theme: v }));
-        try { saveConfig(state); } catch {}
         say(green('  Theme: ' + v));
         if (TUI) { layout({ clear: true }); drawStatus(); }
       };
@@ -1248,7 +1285,6 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     },
     '/clear': async () => {
       resetAgents();
-      pendingAnswers.length = 0;   // an agent that remembers the old conversation must go too
       history = [];
       chatLines.length = 0;   // what is on screen is part of the conversation
       resetStream();
@@ -1257,7 +1293,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         const savedId = sessionId;
         sessionId = null;
         const { deleteSession } = await import('./sessions.js');
-        const answer = (await ask('  Also delete the saved copy on disk? [y/N] ')).trim().toLowerCase();
+        const answer = (await ask('  Also delete the saved copy on disk? [y/N] ', { fresh: true, onEof: 'n' })).trim().toLowerCase();
         if (answer === 'y' || answer === 'yes') {
           say(dim(deleteSession(savedId) ? 'Conversation and its saved copy are gone.' : 'Chat cleared here. Could not delete the saved copy.'));
         } else {
@@ -1297,11 +1333,8 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     }
       // a provider wizard is asking: the line is its answer, never a steer note
       if (setupActive) { ask.feed(input); return; }
-      // "y" typed at an approval that has not been drawn yet used to become a steer
-      // note, so the question then saw nothing and denied: keep it for the question
       if (/^(y|ya|yes|n|no|tidak|batal|cancel|a|s|always|semua|save|simpan)$/i.test(input)) {
-        pendingAnswers.push(input);
-        say(T.muted('  noted "' + input + '": it answers the next question'));
+        say(T.muted('  Wait for the approval question, then answer it.'));
         return;
       }
       if (input.startsWith('/')) { pendingLines.push(input); return; }
@@ -1318,12 +1351,15 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     if (input === '/help' || input === '?' || input === '/bantuan' || input === 'bantuan') return commands['/help']();
     if (input === '/clear' || input === '/cls' || input === 'cls') return commands['/clear']();
     if (input === '/theme' || input.startsWith('/theme ')) { busy = true; try { await commands['/theme'](input.slice(6).trim()); } finally { busy = false; } return afterTask(); }
+    if (/^\/(?:models?|reason)\s/.test(input)) {
+      const [command, ...args] = input.split(/\s+/);
+      return handleInner('/config ' + (command === '/reason' ? 'reasoning' : 'model') + ' ' + args.join(' '));
+    }
     if (input === '/config' || input === '/config show') { busy = true; try { await commands['/config'](''); } finally { busy = false; } return afterTask(); }
     if (input.startsWith('/config ')) {
       // /config <setting> <value>: change one setting and save
       const parts = input.slice(8).trim().split(/\s+/);
       const [setting, value] = parts;
-      const persist = () => { Object.assign(state, normalize({ ...state, mode })); saveConfig(state); if (TUI) drawStatus(); };
       if (setting === 'model') {
         // "/config model <id>" read as an instruction and did nothing but point at
         // /model; setting it directly is what the command promises
@@ -1331,36 +1367,36 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
           say(dim('  model: ') + bold(state.model) + dim('  set: /config model <id>  pick: /model'));
           return;
         }
-        Object.assign(state, normalize({ ...state, model: value }));
-        persist();
+        if (parts.length !== 2 || !/^[A-Za-z0-9._:/-]{1,120}$/.test(value)) { say(red('  usage: /config model <id>')); return; }
+        saveSettings({ model: value });
         say(green('  model: ' + state.model));
         return;
       }
       if (setting === 'mode') {
         if (!['build', 'plan'].includes(value)) { say(dim('  usage: /config mode build|plan')); return; }
-        Object.assign(state, normalize({ ...state, mode: value }));
-        mode = value;
-        persist();
+        saveSettings({ mode: value });
         say(green('  mode: ' + mode));
         return;
       }
-      if (setting === 'reasoning' && ['low', 'high'].includes(value)) { Object.assign(state, normalize({ ...state, reasoning: value })); persist(); say(green('  reasoning: ' + value)); return; }
-      if (setting === 'depth' && ['short', 'normal', 'deep'].includes(value)) { Object.assign(state, normalize({ ...state, explain: value })); persist(); say(green('  depth: ' + value)); return; }
-      if (setting === 'memory' && ['on', 'off'].includes(value)) { Object.assign(state, normalize({ ...state, memory: value === 'on' })); saveConfig(state); say(green('  memory: ' + value)); return; }
-      if (setting === 'humanizer' && ['on', 'off'].includes(value)) { Object.assign(state, normalize({ ...state, humanize: value === 'on' })); saveConfig(state); say(green('  humanizer: ' + value)); return; }
+      if (setting === 'reasoning') {
+        if (parts.length !== 2 || !['low', 'high'].includes(value)) { say(dim('  usage: /reason low|high')); return; }
+        saveSettings({ reasoning: value }); say(green('  reasoning: ' + value)); return;
+      }
+      if (setting === 'depth' && ['short', 'normal', 'deep'].includes(value)) { saveSettings({ explain: value }); say(green('  depth: ' + value)); return; }
+      if (setting === 'memory' && ['on', 'off'].includes(value)) { saveSettings({ memory: value === 'on' }); say(green('  memory: ' + value)); return; }
+      if (setting === 'humanizer' && ['on', 'off'].includes(value)) { saveSettings({ humanize: value === 'on' }); say(green('  humanizer: ' + value)); return; }
       if (setting === 'theme') {
         const want = String(value ?? '').toLowerCase();
         if (!themeNames().includes(want)) { say(red('  No theme named ' + (want || '(empty)') + '.') + dim('  themes: ' + themeNames().join(', '))); return; }
+        saveSettings({ theme: want });
         setTheme(want);
-        Object.assign(state, normalize({ ...state, theme: want }));
-        persist();
         say(green('  theme: ' + want));
         if (TUI) { layout({ clear: true }); drawStatus(); }
         return;
       }
-      if (setting === 'net' && ['allow', 'ask'].includes(value)) { Object.assign(state, normalize({ ...state, permNet: value })); persist(); say(green('  net perm: ' + value)); return; }
-      if (setting === 'edit' && ['allow', 'ask'].includes(value)) { Object.assign(state, normalize({ ...state, permEdit: value })); persist(); say(green('  edit perm: ' + value)); return; }
-      if (setting === 'shell' && ['allow', 'ask'].includes(value)) { Object.assign(state, normalize({ ...state, permShell: value })); persist(); say(green('  shell perm: ' + value)); return; }
+      if (setting === 'net' && ['allow', 'ask'].includes(value)) { saveSettings({ permNet: value }); say(green('  net perm: ' + value)); return; }
+      if (setting === 'edit' && ['allow', 'ask'].includes(value)) { saveSettings({ permEdit: value }); say(green('  edit perm: ' + value)); return; }
+      if (setting === 'shell' && ['allow', 'ask'].includes(value)) { saveSettings({ permShell: value }); say(green('  shell perm: ' + value)); return; }
       if (setting === 'models' || setting === 'modelsuffix') {
         const v = parts.slice(1).join(' ').trim();
         // with no value, report; clearing needs an explicit off/all/none
@@ -1372,17 +1408,23 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         applyModelSuffix(/^(off|all|none|-)$/i.test(v) ? '' : v);
         return;
       }
-      if (setting === 'searchurl') { Object.assign(state, normalize({ ...state, searchUrl: parts.slice(1).join(' ') })); persist(); say(green('  searchUrl set.')); return; }
+      if (setting === 'searchurl') {
+        if (!value) { say(dim('  searchUrl: ') + (state.searchUrl || 'off')); return; }
+        const searchUrl = parts.slice(1).join(' ');
+        saveSettings({ searchUrl: searchUrl.toLowerCase() === 'off' ? '' : searchUrl });
+        say(green(state.searchUrl ? '  searchUrl set.' : '  searchUrl off.')); return;
+      }
       if (setting === 'baseurl' || setting === 'url') {
         const url = parts.slice(1).join(' ').trim();
         if (!/^https?:\/\//.test(url)) { say(red('  base URL must start with http:// or https://')); return; }
-        Object.assign(state, normalize({ ...state, baseUrl: url }));
-        saveConfig(state);
+        const changed = state.baseUrl !== url.replace(/\/+$/, '');
+        saveSettings({ baseUrl: url, apiKey: changed ? '' : state.apiKey });
+        if (changed) say(dim('  Old API key removed. Use /setup if the new endpoint needs a key.'));
         say(green('  base URL: ' + state.baseUrl) + T.muted('  (provider: ' + (state.provider || 'default') + ', model: ' + state.model + ')'));
         if (TUI) drawStatus();
         return;
       }
-      say(dim('  Settings: reasoning|depth|memory|humanizer|edit|shell|net|models|baseurl|searchurl <value> · providers via /provider · model via /model · mode via /plan /build'));
+      say(dim('  /config model|mode|reasoning|depth|memory|humanizer|edit|shell|net|theme|models|baseurl|searchurl <value>. Other settings: edit config.json.'));
       return;
     }
     if (input === '/config-menu') {
@@ -1409,9 +1451,10 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         else if (key === 'mode') { const v = await ask('   mode (plan/build): '); if (['plan', 'build'].includes(v)) { mode = v; Object.assign(state, normalize({ ...state, mode: v })); saveConfig(state); } }
         else if (key === 'reasoning') { const v = await ask('   reasoning (low/high): '); if (['low', 'high'].includes(v)) { Object.assign(state, normalize({ ...state, reasoning: v })); saveConfig(state); } }
         else if (key === 'depth') { const v = await ask('   depth (short/normal/deep): '); if (['short', 'normal', 'deep'].includes(v)) { Object.assign(state, normalize({ ...state, explain: v })); saveConfig(state); } }
-        else if (key === 'edit perm') { const v = await ask('   edit perm (allow/ask): '); if (['allow', 'ask'].includes(v)) { Object.assign(state, normalize({ ...state, permEdit: v })); saveConfig(state); } }
-        else if (key === 'shell perm') { const v = await ask('   shell perm (allow/ask): '); if (['allow', 'ask'].includes(v)) { Object.assign(state, normalize({ ...state, permShell: v })); saveConfig(state); } }
-        else if (key === 'net perm') { const v = await ask('   net perm (allow/ask): '); if (['allow', 'ask'].includes(v)) { Object.assign(state, normalize({ ...state, permNet: v })); saveConfig(state); } }
+        else if (['edit perm', 'shell perm', 'net perm'].includes(key)) {
+          const v = await ask('   ' + key + ' (allow/ask): ');
+          if (['allow', 'ask'].includes(v)) { setPermissions(state, approved, { [permissionKeys[key.split(' ')[0]]]: v }); saveConfig(state); }
+        }
         else if (key === 'memory') { const v = await ask('   memory (on/off): '); if (['on', 'off'].includes(v)) { Object.assign(state, normalize({ ...state, memory: v === 'on' })); saveConfig(state); } }
         else if (key === 'humanizer') { const v = await ask('   humanizer (on/off): '); if (['on', 'off'].includes(v)) { Object.assign(state, normalize({ ...state, humanize: v === 'on' })); saveConfig(state); } }
         say(green('   Saved.'));
@@ -1454,7 +1497,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       if (head === 'remove') {
         if (!parts[1]) { say(T.muted('  usage: /provider remove <name>')); return; }
         if (!state.providers[parts[1]]) { say(red(`  No provider named ${parts[1]}.`)); return; }
-        const ok = (await ask(`   remove provider "${parts[1]}" and its key? [y/N] `)).trim().toLowerCase();
+        const ok = (await ask(`   remove provider "${parts[1]}" and its key? [y/N] `, { fresh: true, onEof: 'n' })).trim().toLowerCase();
         if (ok !== 'y' && ok !== 'yes') { say(T.muted('   cancelled.')); return; }
         const next = removeProvider(state, parts[1]);
         if (!next) { say(red(`  No provider named ${parts[1]}.`)); return; }
@@ -1495,51 +1538,50 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       if (pick) return handleInner(pick);
       return afterTask();
     }
-    if (input === '/plan') { mode = 'plan'; Object.assign(state, normalize({ ...state, mode })); say(yellow('Plan mode: read only.')); if (TUI) drawStatus(); return; }
-    if (input === '/build') { mode = 'build'; Object.assign(state, normalize({ ...state, mode })); say(green('Build mode: real changes.')); if (TUI) drawStatus(); return; }
+    if (input === '/plan') { saveSettings({ mode: 'plan' }); say(yellow('Plan mode: read only.')); return; }
+    if (input === '/build') { saveSettings({ mode: 'build' }); say(green('Build mode: real changes.')); return; }
     if (input === '/reason') {
-      Object.assign(state, normalize({ ...state, reasoning: state.reasoning === 'high' ? 'low' : 'high' }));
-      try { saveConfig(state); } catch {}   // a toggle that forgets itself is a trap
+      saveSettings({ reasoning: state.reasoning === 'high' ? 'low' : 'high' });
       say(dim('Reasoning effort: ' + state.reasoning));
       if (TUI) drawStatus();
       return;
     }
     if (input === '/perm' || input.startsWith('/perm ')) {
       const arg = input.slice(5).trim();
-      const apply = (pe, ps, msg) => {
-        Object.assign(state, normalize({ ...state, permEdit: pe, permShell: ps }));
+      const apply = (patch, msg) => {
+        setPermissions(state, approved, patch);
         saveConfig(state);
         say(green(msg));
         if (TUI) drawStatus();
       };
-      if (arg === 'auto') return apply('allow', 'allow', 'Permissions: edits and shell run without asking.');
-      if (arg === 'safe') return apply('ask', 'ask', 'Permissions: edits and shell ask first.');
+      if (arg === 'auto') return apply({ permEdit: 'allow', permShell: 'allow' }, 'Permissions: edits and shell run without asking.');
+      if (arg === 'safe') return apply({ permEdit: 'ask', permShell: 'ask' }, 'Permissions: edits and shell ask first.');
       const parts = arg.split(/\s+/);
       if (parts[0] === 'edit' && ['allow', 'ask'].includes(parts[1])) {
-        return apply(parts[1], state.permShell, `Edit permission: ${parts[1]}.`);
+        return apply({ permEdit: parts[1] }, `Edit permission: ${parts[1]}.`);
       }
       if (parts[0] === 'shell' && ['allow', 'ask'].includes(parts[1])) {
-        return apply(state.permEdit, parts[1], `Shell permission: ${parts[1]}.`);
+        return apply({ permShell: parts[1] }, `Shell permission: ${parts[1]}.`);
       }
       if (!arg && (TUI || canPickInteractive())) {
         busy = true;
         let pick = null;
         try {
-          const now = state.permEdit === 'ask' && state.permShell === 'ask' ? 'safe' : state.permEdit === 'allow' && state.permShell === 'allow' ? 'auto' : '';
+          const now = effective('edit') === 'ask' && effective('shell') === 'ask' ? 'safe' : effective('edit') === 'allow' && effective('shell') === 'allow' ? 'auto' : '';
           pick = await choose('Should it ask before it changes files or runs commands?', [
             { label: 'Ask first', hint: 'you approve every change, safest when starting out', value: 'safe', current: now === 'safe' },
             { label: 'Work freely', hint: 'no questions, faster for people who trust it', value: 'auto', current: now === 'auto' },
             { label: 'Choose one by one', hint: 'opens settings', value: 'custom', current: !now }
           ]);
         } finally { busy = false; }
-        if (pick === 'safe') apply('ask', 'ask', 'Permissions: edits and shell ask first.');
-        if (pick === 'auto') apply('allow', 'allow', 'Permissions: edits and shell run without asking.');
+        if (pick === 'safe') apply({ permEdit: 'ask', permShell: 'ask' }, 'Permissions: edits and shell ask first.');
+        if (pick === 'auto') apply({ permEdit: 'allow', permShell: 'allow' }, 'Permissions: edits and shell run without asking.');
         if (pick === 'custom') return handleInner('/config');
         return afterTask();
       }
       say(T.muted('  ── permissions ──'));
-      say('  ' + T.muted('edit') + '   ' + T.text(state.permEdit) + T.muted('  (write_file, edit_file, delete_file)'));
-      say('  ' + T.muted('shell') + '   ' + T.text(state.permShell));
+      say('  ' + T.muted('edit') + '   ' + T.text(effective('edit')) + T.muted('  (write_file, edit_file, delete_file)'));
+      say('  ' + T.muted('shell') + '   ' + T.text(effective('shell')));
       say('  ' + T.muted('granted this session') + '  ' + T.text([...approved].join(', ') || 'none'));
       say('');
       say('  ' + T.muted('/perm auto') + '   never ask (saved)');
@@ -1575,9 +1617,9 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       say('  ' + T.muted('mode      ') + (mode === 'plan'
         ? T.text('plan') + T.muted(' (read only, changes nothing)')
         : T.text('build') + T.muted(' (may change files)')) + T.muted('  change: /build or /plan'));
-      say('  ' + T.muted('allow     ') + T.muted('edit files ') + askState(state.permEdit)
-        + T.muted(' · run commands ') + askState(state.permShell)
-        + T.muted(' · use internet ') + (state.permNet === 'ask' ? T.text('asks first') : T.success('always allowed'))
+      say('  ' + T.muted('allow     ') + T.muted('edit files ') + askState(effective('edit'))
+        + T.muted(' · run commands ') + askState(effective('shell'))
+        + T.muted(' · use internet ') + (effective('net') === 'ask' ? T.text('asks first') : T.success('always allowed'))
         + T.muted('  change: /perm auto'));
       say('  ' + T.muted('memory    ') + onOff(state.memory) + T.muted(' (notes from earlier sessions)')
         + T.muted('  change: /memory'));
@@ -1658,6 +1700,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       return afterTask();
     }
     if (input === '/compact') {
+      bindHistory();
       busy = true;
       say(dim('   Compacting conversation...'));
       const before = history.reduce((n, m) => n + (m.content?.length ?? 0) + 24, 0);
@@ -1733,8 +1776,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         if (!b.ok) { say(red('Boost failed: ' + b.error)); return; }
         lastBoost = b;
         say(cyan(`  ⚡ boost ${b.branch}`) + dim(` worktree at ${b.dir}`));
-        const res = await runObjective(state, objective, b.dir, [], { ...hooksForRun(), skipMemory: true });
-        pendingAnswers.length = 0;   // a stray "y" must not approve the next task
+        const res = await runObjective(state, objective, b.dir, [], hooksForRun(), { skipMemory: true });
         say((res.aborted ? yellow('  ■ Stopped') : green('  ⚡ Boost task done')) + dim(` in ${b.branch}`));
         const c = boost.commitBoost(b.dir, 'boost: ' + objective.slice(0, 80));
         if (c && c.empty && c.ignored?.length) {
@@ -1765,7 +1807,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
           say(T.muted('  ── boost changes ──'));
           if (d.stat) say(T.muted('  ' + trunc(String(d.stat).split('\n').pop() ?? '', 100)));
           for (const f of d.files) say('  ' + T.path(f));
-          const a = await ask(`   [y] merge into ${boost.currentBranch(process.cwd())} · [n] keep worktree: `);
+          const a = await ask(`   [y] merge into ${boost.currentBranch(process.cwd())} · [n] keep worktree: `, { fresh: true, onEof: 'n' });
           if (/^y/i.test(a.trim())) {
             const m = boost.mergeBoost(process.cwd(), b.branch);
             if (m.ok) { say(green('Merged into your branch.')); boost.cleanupBoost(process.cwd(), b.dir, b.branch); lastBoost = null; }
@@ -1805,8 +1847,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       }
       // listing: once a keyword is configured (ineed unlock / INEED_DEV_KEYWORD),
       // /skills reveals gated skills. With no keyword, they stay hidden.
-      const objective = kw ? (input.includes(kw) ? input : kw) : input;
-      const all = listSkills(process.cwd(), objective);
+      const all = listSkills(process.cwd(), input);
       const gated = all.filter(x => x.gated).length;
       const open = all.filter(x => !x.gated);
       say(open.length ? open.map(s => `  ${cyan(s.name)} ${dim('(' + s.scope + ')')} ${s.description}`).join('\n') : yellow('No skills installed.'));
@@ -1822,10 +1863,10 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     }
     if (input === '/new') {
       resetAgents();
-      pendingAnswers.length = 0;
       let code = null;
       if (history.length) {
-        try { code = saveSession({ id: sessionId, cwd: process.cwd(), model: state.model, history }); } catch {}
+        code = checkpoint();
+        if (!code) return;
       }
       history = [];
       sessionId = null;
@@ -1837,7 +1878,6 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     }
     if (input === '/resume' || input.startsWith('/resume ')) {
       resetAgents();
-      pendingAnswers.length = 0;
       const codeArg = input === '/resume' ? '' : input.slice(8).trim();
       busy = true;
       const list = listSessions();
@@ -1846,6 +1886,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         const s = loadSession(codeArg);
         if (s?.history?.length) {
           history = s.history;
+          historyRoute = s.route ?? null;
           sessionId = s.id;
           renderHistory(s.history);
           say(green(`Resumed ${s.id} (${Math.floor(s.history.length / 2)} turns). Continue where we left off.`));
@@ -1872,6 +1913,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       const s = pick ? loadSession(pick.trim()) : list[0];
       if (s?.history?.length) {
         history = s.history;
+        historyRoute = s.route ?? null;
         sessionId = s.id;
         renderHistory(s.history);
         say(green(`Resumed ${s.id} (${Math.floor(s.history.length / 2)} turns). Continue where we left off.`));
@@ -1909,7 +1951,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       // saved providers untouched
       busy = true;
       try {
-        const prof = await inPlainSetup(() => wizard(ask, { fromCommand: true, save: false }));
+        const prof = await inPlainSetup(() => wizard(ask, { save: false }));
         const next = addProvider(state, state.provider || 'default', prof);
         if (!next) throw new Error('could not save the provider');
         Object.assign(state, normalize(next));
@@ -1929,17 +1971,21 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
       return afterTask();
     }
     if (input === '/reset') {
-      clearConfig();
-      say(dim('Config cleared. Running setup...'));
       busy = true;
       try {
-        const c = await wizard(ask, { fromCommand: true });
-        Object.assign(state, normalize(c));
-        mode = state.mode;
-        setTheme(state.theme);
-        say(green('Ready. ' + state.model));
-        if (TUI) layout();
-      } catch { return doExit(); }
+        const c = await inPlainSetup(async () => await confirmReset(ask) ? wizard(ask, { modelSuffix: '' }) : null);
+        if (c) {
+          Object.assign(state, c);
+          approved.clear();
+          mode = state.mode;
+          setTheme(state.theme);
+          say(green('Ready. ' + state.model));
+          if (TUI) layout();
+        } else say(dim('Cancelled. Nothing was deleted.'));
+      } catch (err) {
+        say(red(err.aborted ? 'Setup cancelled. Nothing changed.' : 'Could not save setup. Nothing changed.'));
+        clearQuestionLine();
+      }
       busy = false;
       return afterTask();
     }
@@ -2038,7 +2084,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     const full = currentBranch(process.cwd());
     const branch = full && !['main', 'master'].includes(full) ? full.split('/').pop() : null;
     const tok = usage.input || usage.output ? ` ${usage.output >= 1000 ? (usage.output / 1000).toFixed(1) + 'k' : usage.output} tok` : '';
-    rl.setPrompt(`\n[${mode}/${state.reasoning}] ${bold(green('ineed'))}${branch ? ' ' + gray('(' + branch + ')') : ''}${tok} ${green(legacyConsole ? '>' : '❯')} `);
+    rl.setPrompt(`[${mode}/${state.reasoning}] ${bold(green('ineed'))}${branch ? ' ' + gray('(' + branch + ')') : ''}${tok} ${green(legacyConsole ? '>' : '❯')} `);
     // keep the cursor where the user left it: text typed during the task stays
     // editable at its end instead of new keys landing at the start of it
     rl.prompt(true);
@@ -2058,7 +2104,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
         ]
       : [
           dim('Type what you want. ') + bold('menu') + dim(' shows what you can do, /help lists every command.')
-            + (state.permEdit === 'ask' || state.permShell === 'ask' ? dim(' Edits and shell ask first: /perm auto to relax.') : '')
+            + (effective('edit') === 'ask' || effective('shell') === 'ask' ? dim(' Edits and shell ask first: /perm auto to relax.') : '')
         ];
     for (const l of lines) say(l);
     // an old config may still point at the retired built-in gateway: say so
@@ -2301,7 +2347,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
     // most, and dropped one by one when the terminal is narrow.
     const bits = [trunc(shortPath(process.cwd()), 30)];
     if (cols >= 64) bits.push(state.memory ? 'icm on' : 'icm off');
-    if (cols >= 84) bits.push(state.permEdit === 'allow' && state.permShell === 'allow' ? 'perm auto' : 'perm ask');
+    if (cols >= 84) bits.push(effective('edit') === 'allow' && effective('shell') === 'allow' ? 'perm auto' : 'perm ask');
     const hint = bits.join(' · ');
     const pad = Math.max(0, cols - 2 - visLen(rail) - 1 - visLen(hint));
     row(composerTop + 1 + textRows, rail + ' '.repeat(pad) + fgOn('muted') + hint + fgOff() + ' ');
@@ -2521,7 +2567,7 @@ export async function startSession(cfg, { fresh = false, resume = null, resumeId
   const finishPaste = () => {
     if (pasteGuard) { clearTimeout(pasteGuard); pasteGuard = null; }
     if (!pasteCapture) return;
-    const raw = pasteCapture.text;
+    const raw = pasteCapture.discard ? '' : pasteCapture.text;
     pasteCapture = null;
     const clean = String(raw)
       .replace(/\r\n?/g, '\n')                          // normalize newlines
